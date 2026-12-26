@@ -1,0 +1,2 @@
+invalid = range(0, 10, 0)
+println(invalid)

@@ -1,0 +1,26 @@
+func increment(mut int: value) {
+    value += 1
+}
+
+func multiply(int: left, int: right) {
+    return left * right
+}
+
+func makeMultiplier(int: factor) {
+    return ref(multiply(factor))
+}
+
+value = 4
+incrementRef = ref(increment())
+incrementRef(value)
+say(value)
+
+multiplyByTen = makeMultiplier(10)
+say(multiplyByTen(7))
+
+x = 3
+capture = ref(multiply(x))
+x = 100
+say(capture(5))
+
+say("END")

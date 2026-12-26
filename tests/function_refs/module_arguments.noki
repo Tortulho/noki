@@ -1,0 +1,15 @@
+import refmodule
+
+base = 40
+callback = ref(refmodule.addTo(base))
+base = 100
+
+say(callback(2))
+say(refmodule.addTo(1, 2))
+
+count = 1
+increment = ref(refmodule.increment())
+increment(count)
+say(count)
+refmodule.increment(count)
+say(count)

@@ -1,0 +1,39 @@
+println("RANGE DEFAULT")
+for i in range(5) {
+    println(i)
+}
+
+println("RANGE START STOP")
+for i in range(2, 6) {
+    println(i)
+}
+
+println("RANGE STEP")
+for i in range(2, 10, 2) {
+    println(i)
+}
+
+println("RANGE NEGATIVE STEP")
+for i in range(10, 0, -2) {
+    println(i)
+}
+
+println("RANGE EMPTY")
+for i in range(3, 3) {
+    println(i)
+}
+
+numbers = range(2, 10, 2)
+println("SIZE ", numbers.size())
+println("TEMP SIZE ", range(2, 10, 2).size())
+println("INDEX ", numbers[2])
+println("NEGATIVE INDEX ", numbers[-1])
+println("IN ", 6 in numbers)
+println("NOT IN ", 7 in numbers)
+
+println("RANGE NEGATIVE MEMBERSHIP ", 6 in range(10, 0, -2))
+println("VECTOR MEMBERSHIP ", 3 in [1, 3, 4, 12])
+println("RANGE DIRECTION MISMATCH")
+for i in range(10, 0) {
+    println(i)
+}

@@ -1,0 +1,7 @@
+class InvalidIterable {
+    func __iter__() {
+        return 42
+    }
+}
+
+iterator = iter(InvalidIterable())

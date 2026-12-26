@@ -1,0 +1,6 @@
+class CallbackBox {
+    func: callback
+}
+
+box = CallbackBox()
+box.callback = 12

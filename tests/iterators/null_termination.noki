@@ -1,0 +1,35 @@
+println("NULL IS NOT ZERO")
+println(null == 0)
+println(null != 0)
+
+println("VECTOR NULL TERMINATES")
+iterator = iter([1, null, 3])
+println(next(iterator))
+println(next(iterator))
+println(next(iterator))
+
+class BrokenIterator {
+    int : state = 0
+
+    func __iter__() {
+        return this
+    }
+
+    func __next__() {
+        if this.state == 0 {
+            this.state += 1
+            return 7
+        }
+        if this.state == 1 {
+            this.state += 1
+            return null
+        }
+        return 99
+    }
+}
+
+println("CUSTOM NULL IS TERMINAL")
+iterator = iter(BrokenIterator())
+println(next(iterator))
+println(next(iterator))
+println(next(iterator))

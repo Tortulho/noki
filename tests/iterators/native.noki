@@ -1,0 +1,51 @@
+println("VECTOR")
+for value in [1, 3, 4, 12] {
+    println(value)
+}
+
+println("NEXT")
+iterator = iter([8, 9])
+println(next(iterator))
+println(next(iterator))
+println(next(iterator))
+
+println("SAME ITERATOR")
+iterator = iter(range(4))
+println(next(iterator))
+alias = iter(iterator)
+println(next(alias))
+println(next(iterator))
+println(next(iterator))
+println(next(iterator))
+
+println("FOR RESUMES ITERATOR")
+iterator = iter(range(4))
+println(next(iterator))
+for value in iterator {
+    println(value)
+}
+
+println("BREAK CONTINUE")
+for value in range(10) {
+    if value == 2 {
+        continue
+    }
+    if value == 5 {
+        break
+    }
+    println(value)
+}
+
+println("NESTED")
+for outer in range(2) {
+    for inner in range(2) {
+        println(outer * 10 + inner)
+    }
+}
+
+println("DIRECT NEXT TEMPORARY")
+iterator3 = iter(range(2))
+println(next(iterator3))
+println(next(iterator3))
+println(next(iterator3))
+println(next(iterator3))

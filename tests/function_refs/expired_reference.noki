@@ -1,0 +1,10 @@
+func makeCallback() {
+    func temporary() {
+        return 12
+    }
+
+    return ref(temporary())
+}
+
+callback = makeCallback()
+callback()

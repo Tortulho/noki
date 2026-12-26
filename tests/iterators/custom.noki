@@ -1,0 +1,91 @@
+class Counter {
+    int : current = 0
+    int : limit = 0
+
+    func init(n) {
+        this.limit = n
+    }
+
+    func __iter__() {
+        return this
+    }
+
+    func __next__() {
+        if this.current >= this.limit {
+            return null
+        }
+
+        result = this.current
+        this.current += 1
+        return result
+    }
+
+    func getCurrent() {
+        return this.current
+    }
+
+    func getSelf() {
+        return this
+    }
+}
+
+println("CUSTOM SELF ITERATOR")
+counter = Counter(4)
+for value in counter {
+    println(value)
+}
+println("ORIGINAL COUNTER STATE")
+println(counter.getCurrent())
+
+println("PUBLIC ITER/NEXT")
+iterator = iter(Counter(3))
+println(next(iterator))
+println(next(iterator))
+println(next(iterator))
+println(next(iterator))
+
+println("THIS REFERENCE")
+objectReference = counter.getSelf()
+objectReference.current = 12
+println(counter.getCurrent())
+println(objectReference.getCurrent())
+
+println("ITER MUTATES ORIGINAL INSTANCE")
+counter2 = Counter(2)
+iterator2 = iter(counter2)
+println(next(iterator2))
+println(counter2.getCurrent())
+
+class RangeSource {
+    int : limit = 0
+
+    func init(n) {
+        this.limit = n
+    }
+
+    func __iter__() {
+        return iter(range(this.limit))
+    }
+}
+
+println("CUSTOM RETURNS NATIVE ITERATOR")
+for value in RangeSource(3) {
+    println(value)
+}
+
+class IteratorFactory {
+    int : limit = 0
+
+    func init(n) {
+        this.limit = n
+    }
+
+    func __iter__() {
+        return Counter(this.limit)
+    }
+}
+
+println("CUSTOM RETURNS ANOTHER NOKI ITERATOR")
+for value in IteratorFactory(3) {
+    println(value)
+}

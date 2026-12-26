@@ -1,0 +1,7 @@
+class MissingIter {
+    func __next__() {
+        return null
+    }
+}
+
+iterator = iter(MissingIter())

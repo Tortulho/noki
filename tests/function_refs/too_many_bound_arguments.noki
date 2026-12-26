@@ -1,0 +1,5 @@
+func add(int: a, int: b) {
+    return a + b
+}
+
+callback = ref(add(1, 2, 3))
