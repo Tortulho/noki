@@ -33,6 +33,7 @@ class builtin {
         static RuntimeValue toInt(const std::vector<RuntimeValue>& args);
         static RuntimeValue toFloat(const std::vector<RuntimeValue>& args);
         static RuntimeValue toString(const std::vector<RuntimeValue>& args);
+        static RuntimeValue range(const std::vector<RuntimeValue>& args);
 
         static RuntimeValue type(const std::vector<RuntimeValue>& args);
         static RuntimeValue isInt(const std::vector<RuntimeValue>& args);

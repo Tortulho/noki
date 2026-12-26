@@ -15,6 +15,7 @@ enum TypeNode {
 
     // Identificadores
     VARIABLE,
+    THIS,
 
     // Expressões
     UNARY_EXPR,
@@ -23,6 +24,7 @@ enum TypeNode {
     // FUNC
     FUNCTION_CALL,
     FUNCTION_DECLARATION,
+    FUNCTION_TYPE,
     FUNCTION_PARAMETERS,
     FUNCTION_PARAMETER,
 
@@ -51,6 +53,14 @@ enum TypeNode {
     //CLASSES
     CLASS_DECLARATION,
     CLASS_FIELD_DECLARATION,
+    CLASS_BASE_INIT,
+
+    // Tipo declarado de um campo ou parâmetro que é o nome de uma
+    // classe Noki (por exemplo, 'Animal : pet'), em vez de um dos
+    // tipos primitivos (INT, FLOAT, ...). O nome da classe fica no
+    // 3.º filho da declaração do campo (ou em FunctionParameter,
+    // para parâmetros), não neste próprio valor.
+    CLASSTYPE,
 
     EXIT,
 

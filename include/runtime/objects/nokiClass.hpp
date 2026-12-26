@@ -33,6 +33,8 @@ public:
         Environment* moduleEnvironment,
         std::unique_ptr<ASTNode> declaration,
         RuntimeObjectInstanceID parentDefinitionID =
+            INVALID_CANONICAL_ID,
+        RuntimeObjectInstanceID baseDefinitionID =
             INVALID_CANONICAL_ID
     );
 
@@ -47,10 +49,20 @@ public:
         Environment* moduleEnvironment,
         RuntimeObjectInstanceID canonicalDefinitionID,
         RuntimeObjectInstanceID parentDefinitionID =
+            INVALID_CANONICAL_ID,
+        RuntimeObjectInstanceID baseDefinitionID =
             INVALID_CANONICAL_ID
     );
 
     std::unique_ptr<RuntimeObject> clone() const override;
+
+    // Resolve a classe base declarada na AST (guardada em as) no
+    // ambiente do módulo. Devolve o ID da definição canónica da
+    // base, ou INVALID_CANONICAL_ID se a declaração não tem base.
+    static RuntimeObjectInstanceID resolveBaseDefinitionID(
+        const ASTNode& declaration,
+        Environment& moduleEnvironment
+    );
 
     void establishCanonicalIdentity();
 
@@ -87,6 +99,25 @@ public:
     {
         return parentDefinitionID;
     }
+
+    bool hasBase() const noexcept
+    {
+        return baseDefinitionID != INVALID_CANONICAL_ID;
+    }
+
+    RuntimeObjectInstanceID getBaseDefinitionID() const noexcept
+    {
+        return baseDefinitionID;
+    }
+
+    // Devolve a definição canónica da classe base, ou nullptr
+    // se a classe não tem base. Lança exceção se a base
+    // registada já não estiver disponível.
+    const NokiClass* getBaseDefinition() const;
+
+    // Verdadeiro se esta classe é a própria classe indicada
+    // ou se deriva dela, direta ou indiretamente.
+    bool isSameOrDerivedFrom(const NokiClass& ancestor) const;
 
     Environment* getModuleEnvironment() const noexcept
     {
@@ -134,6 +165,11 @@ private:
         INVALID_CANONICAL_ID;
 
     RuntimeObjectInstanceID parentDefinitionID =
+        INVALID_CANONICAL_ID;
+
+    // Definição canónica da classe base. Não é proprietário:
+    // a base pertence ao RuntimeValue guardado no ambiente.
+    RuntimeObjectInstanceID baseDefinitionID =
         INVALID_CANONICAL_ID;
 
     // A AST contém string_views. Esta storage mantém os seus
