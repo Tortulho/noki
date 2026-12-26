@@ -23,10 +23,9 @@ for idx in range(0, target.size()) {
 
     if char == targetchar {
         output = output + char
-        say("Target found: '" + output + "'")
-    }
-    else {
-        say("Character not found: '" + targetchar + "'")
+    } else {
         break
     }
 }
+
+say("Target found: '" + output + "'")
