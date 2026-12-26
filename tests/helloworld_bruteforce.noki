@@ -1,0 +1,32 @@
+import string
+
+alphabet = " abcdefghijklmnopqrstuvwxyz"
+target = "hello world"
+output = ""
+
+for idx in range(0, target.size()) {
+    char_idx = 0
+    char = alphabet.at(char_idx)
+    targetchar = target.at(idx)
+
+    while char != targetchar {
+        say(output + char)
+
+        char_idx += 1
+
+        if char_idx >= alphabet.size() {
+            break
+        }
+
+        char = alphabet.at(char_idx)
+    }
+
+    if char == targetchar {
+        output = output + char
+        say("Target found: '" + output + "'")
+    }
+    else {
+        say("Character not found: '" + targetchar + "'")
+        break
+    }
+}
