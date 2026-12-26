@@ -1,0 +1,19 @@
+import time
+
+t = time.now()
+
+for i in range(0,1000000) {
+
+}
+
+t = time.now().getms() - t.getms()
+say("Finished, time: " + string(t) + "ms")
+t = time.now()
+
+i = 0
+while (i < 1000000) {
+    i+=1
+}
+
+t = time.now().getms() - t.getms()
+say("Finished, time: " + string(t) + "ms")
