@@ -42,7 +42,7 @@ c = a + b
 d = a - b
 e = a * b
 f = a / b
-h = a ** b (pow)
+h = a ^ b
 ```
 
 Expressions can also be used directly:
@@ -529,7 +529,7 @@ c = a + b
 d = a - b
 e = a * b
 f = a / b
-h = a ** b (pow / potência)
+h = a ^ b
 ```
 
 Também podem ser utilizadas expressões:
