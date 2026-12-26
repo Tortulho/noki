@@ -137,13 +137,4 @@ Ainda não são suportados:
 
 A aplicação parcial associa sempre argumentos posicionais pela ordem da assinatura. No início de uma chamada, o interpretador guarda o handle e os argumentos associados antes de avaliar os argumentos restantes; assim, uma expressão de argumento pode reatribuir a variável que continha o callback sem invalidar a chamada já iniciada.
 
-## 9. Testes
-
-A partir da raiz do projeto, depois de compilar:
-
-```sh
-make optimized
-sh tests/function_refs/run.sh ./nokifer
-```
-
 O script testa criação diferida, aplicação parcial e encadeada, cópia de referências (incluindo dentro de classes e vetores), chamadas de builtins, parâmetros `func`, campos e elementos de vetores, chamadas imediatas, referências devolvidas por funções, referências de módulos, reatribuição do callback durante a avaliação dos argumentos, argumentos `mut` no momento da chamada e erros esperados.
