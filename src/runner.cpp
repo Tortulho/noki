@@ -11,7 +11,7 @@ EvalResult Runner::run(const std::string& source) {
     Token::tokenize(source, tokens);
 
     // DEBUG
-    std::cout << "DEBUG - PRINT TOKENS HERE WITH DEBUGGER\n";
+    //std::cout << "DEBUG - PRINT TOKENS HERE WITH DEBUGGER\n";
 
     Parser parser(tokens);
 
@@ -24,7 +24,7 @@ EvalResult Runner::run(const std::string& source) {
 
     // DEBUG
     // DUMP THE AST HERE
-    node->dump(4);
+    //node->dump(4);
 
     EvalResult result = Interpreter::eval(*node);
 

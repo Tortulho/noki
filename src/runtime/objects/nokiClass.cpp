@@ -56,6 +56,134 @@ namespace
 
         return count;
     }
+
+    // Uma classe derivada não pode redeclarar campos herdados,
+    // nem declarar um campo com o nome de um método herdado.
+    // Redefinir um método herdado (sobrescrita) é permitido.
+    // O init não é herdado e as classes aninhadas também não.
+    void validateInheritedMembers(
+        const ASTNode& declaration,
+        const NokiClass& base
+    )
+    {
+        for (const auto& member : declaration.children)
+        {
+            if (
+                member == nullptr ||
+                member->children.empty() ||
+                member->children[0] == nullptr ||
+                member->children[0]->getType() !=
+                    ASTNode::TypeNode::VARIABLE
+            )
+            {
+                continue;
+            }
+
+            const ASTNode::TypeNode memberType =
+                member->getType();
+
+            if (
+                memberType !=
+                    ASTNode::TypeNode::CLASS_FIELD_DECLARATION &&
+                memberType !=
+                    ASTNode::TypeNode::FUNCTION_DECLARATION
+            )
+            {
+                continue;
+            }
+
+            const std::string_view memberName =
+                member->children[0]->getString();
+
+            if (
+                memberType ==
+                    ASTNode::TypeNode::FUNCTION_DECLARATION &&
+                memberName == "init"
+            )
+            {
+                continue;
+            }
+
+            for (
+                const NokiClass* ancestor = &base;
+                ancestor != nullptr;
+                ancestor = ancestor->getBaseDefinition()
+            )
+            {
+                for (
+                    const auto& inherited :
+                    ancestor->getDeclaration().children
+                )
+                {
+                    if (
+                        inherited == nullptr ||
+                        inherited->children.empty() ||
+                        inherited->children[0] == nullptr ||
+                        inherited->children[0]->getType() !=
+                            ASTNode::TypeNode::VARIABLE
+                    )
+                    {
+                        continue;
+                    }
+
+                    const ASTNode::TypeNode inheritedType =
+                        inherited->getType();
+
+                    if (
+                        inheritedType !=
+                            ASTNode::TypeNode::
+                                CLASS_FIELD_DECLARATION &&
+                        inheritedType !=
+                            ASTNode::TypeNode::
+                                FUNCTION_DECLARATION
+                    )
+                    {
+                        continue;
+                    }
+
+                    if (
+                        inherited->children[0]->getString() !=
+                        memberName
+                    )
+                    {
+                        continue;
+                    }
+
+                    if (
+                        inheritedType ==
+                        ASTNode::TypeNode::CLASS_FIELD_DECLARATION
+                    )
+                    {
+                        throw std::runtime_error(
+                            "Member '" +
+                            std::string(memberName) +
+                            "' redeclares a field inherited "
+                            "from class '" +
+                            ancestor->getClassName() + "'."
+                        );
+                    }
+
+                    if (
+                        inheritedType ==
+                            ASTNode::TypeNode::
+                                FUNCTION_DECLARATION &&
+                        memberType ==
+                            ASTNode::TypeNode::
+                                CLASS_FIELD_DECLARATION
+                    )
+                    {
+                        throw std::runtime_error(
+                            "Field '" +
+                            std::string(memberName) +
+                            "' redeclares a method inherited "
+                            "from class '" +
+                            ancestor->getClassName() + "'."
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 NokiClass::NokiClass(
@@ -67,7 +195,8 @@ NokiClass::NokiClass(
     RuntimeObjectTypeID classTypeID,
     Environment* moduleEnvironment,
     std::unique_ptr<ASTNode> declaration,
-    RuntimeObjectInstanceID parentDefinitionID
+    RuntimeObjectInstanceID parentDefinitionID,
+    RuntimeObjectInstanceID baseDefinitionID
 )
     : RuntimeObject(manager, objectTypeID),
       moduleName(std::move(moduleName)),
@@ -76,6 +205,7 @@ NokiClass::NokiClass(
       classTypeID(classTypeID),
       moduleEnvironment(moduleEnvironment),
       parentDefinitionID(parentDefinitionID),
+      baseDefinitionID(baseDefinitionID),
       declaration(std::move(declaration))
 {
     if (
@@ -131,6 +261,48 @@ NokiClass::NokiClass(
         );
     }
 
+    // A base registada tem de corresponder à base declarada.
+    bool declaresBase = false;
+
+    if (
+        std::holds_alternative<std::string_view>(
+            this->declaration->as
+        )
+    )
+    {
+        declaresBase =
+            !std::get<std::string_view>(
+                this->declaration->as
+            ).empty();
+    }
+
+    if (declaresBase != (baseDefinitionID != INVALID_CANONICAL_ID))
+    {
+        throw std::runtime_error(
+            "Noki class base does not match its declaration."
+        );
+    }
+
+    if (baseDefinitionID != INVALID_CANONICAL_ID)
+    {
+        const auto* base =
+            dynamic_cast<const NokiClass*>(
+                manager->findInstance(baseDefinitionID)
+            );
+
+        if (base == nullptr || !base->isCanonical())
+        {
+            throw std::runtime_error(
+                "Noki class has no valid base definition."
+            );
+        }
+
+        validateInheritedMembers(
+            *this->declaration,
+            *base
+        );
+    }
+
     // Fazer a definição independente do tempo de vida do
     // texto-fonte, incluindo os textos dos membros aninhados.
     ownASTStringViews(
@@ -148,7 +320,8 @@ NokiClass::NokiClass(
     RuntimeObjectTypeID classTypeID,
     Environment* moduleEnvironment,
     RuntimeObjectInstanceID canonicalDefinitionID,
-    RuntimeObjectInstanceID parentDefinitionID
+    RuntimeObjectInstanceID parentDefinitionID,
+    RuntimeObjectInstanceID baseDefinitionID
 )
     : RuntimeObject(manager, objectTypeID),
       moduleName(std::move(moduleName)),
@@ -157,7 +330,8 @@ NokiClass::NokiClass(
       classTypeID(classTypeID),
       moduleEnvironment(moduleEnvironment),
       canonicalDefinitionID(canonicalDefinitionID),
-      parentDefinitionID(parentDefinitionID)
+      parentDefinitionID(parentDefinitionID),
+      baseDefinitionID(baseDefinitionID)
 {
     if (
         manager == nullptr ||
@@ -170,6 +344,136 @@ NokiClass::NokiClass(
             "Invalid Noki class definition reference."
         );
     }
+
+    if (baseDefinitionID != INVALID_CANONICAL_ID)
+    {
+        const auto* base =
+            dynamic_cast<const NokiClass*>(
+                manager->findInstance(baseDefinitionID)
+            );
+
+        if (base == nullptr || !base->isCanonical())
+        {
+            throw std::runtime_error(
+                "Noki class has no valid base definition."
+            );
+        }
+    }
+}
+
+RuntimeObjectInstanceID NokiClass::resolveBaseDefinitionID(
+    const ASTNode& declaration,
+    Environment& moduleEnvironment
+)
+{
+    if (
+        !std::holds_alternative<std::string_view>(
+            declaration.as
+        )
+    )
+    {
+        return INVALID_CANONICAL_ID;
+    }
+
+    const std::string baseName(
+        std::get<std::string_view>(declaration.as)
+    );
+
+    if (baseName.empty())
+    {
+        return INVALID_CANONICAL_ID;
+    }
+
+    RuntimeValue* value =
+        moduleEnvironment.findLocalVar(baseName);
+
+    if (value == nullptr)
+    {
+        throw std::runtime_error(
+            "Base class '" + baseName + "' is not defined."
+        );
+    }
+
+    if (!value->isObject())
+    {
+        throw std::runtime_error(
+            "Base '" + baseName + "' is not a Noki class."
+        );
+    }
+
+    const auto* baseClass =
+        dynamic_cast<const NokiClass*>(value->getObject());
+
+    if (
+        baseClass == nullptr ||
+        baseClass->getCanonicalDefinitionID() ==
+            INVALID_CANONICAL_ID
+    )
+    {
+        throw std::runtime_error(
+            "Base '" + baseName + "' is not a Noki class."
+        );
+    }
+
+    return baseClass->getCanonicalDefinitionID();
+}
+
+const NokiClass* NokiClass::getBaseDefinition() const
+{
+    if (baseDefinitionID == INVALID_CANONICAL_ID)
+    {
+        return nullptr;
+    }
+
+    RuntimeObjectManager* manager = getObjectManager();
+
+    if (manager == nullptr)
+    {
+        throw std::runtime_error(
+            "Noki class has no object manager."
+        );
+    }
+
+    const auto* base =
+        dynamic_cast<const NokiClass*>(
+            manager->findInstance(baseDefinitionID)
+        );
+
+    if (base == nullptr || !base->isCanonical())
+    {
+        throw std::runtime_error(
+            "Base Noki class definition is unavailable."
+        );
+    }
+
+    return base;
+}
+
+bool NokiClass::isSameOrDerivedFrom(
+    const NokiClass& ancestor
+) const
+{
+    const RuntimeObjectInstanceID ancestorID =
+        ancestor.getCanonicalDefinitionID();
+
+    if (ancestorID == INVALID_CANONICAL_ID)
+    {
+        return false;
+    }
+
+    const NokiClass* candidate = this;
+
+    while (candidate != nullptr)
+    {
+        if (candidate->getCanonicalDefinitionID() == ancestorID)
+        {
+            return true;
+        }
+
+        candidate = candidate->getBaseDefinition();
+    }
+
+    return false;
 }
 
 void NokiClass::establishCanonicalIdentity()
@@ -316,7 +620,8 @@ std::unique_ptr<RuntimeObject> NokiClass::clone() const
         classTypeID,
         moduleEnvironment,
         canonicalDefinitionID,
-        parentDefinitionID
+        parentDefinitionID,
+        baseDefinitionID
     );
 }
 
@@ -495,6 +800,14 @@ void NokiClass::registerNestedClasses(
             );
         }
 
+        // Resolver a base antes de registar o tipo, para que uma
+        // base inexistente não deixe registos por desfazer.
+        const RuntimeObjectInstanceID nestedBaseID =
+            resolveBaseDefinitionID(
+                *nestedDeclaration,
+                *moduleEnvironment
+            );
+
         const RuntimeObjectTypeID nestedTypeID =
             manager.registerType(nestedQualifiedName);
 
@@ -516,7 +829,8 @@ void NokiClass::registerNestedClasses(
                 nestedTypeID,
                 moduleEnvironment,
                 std::move(nestedDeclaration),
-                getCanonicalDefinitionID()
+                getCanonicalDefinitionID(),
+                nestedBaseID
             );
 
         nestedObject->establishCanonicalIdentity();

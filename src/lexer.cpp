@@ -309,6 +309,18 @@ void Token::tokenize(const std::string& input, std::vector<Token>& tokens) {
 
             continue;
         }
+
+        // Byte não reconhecido por nenhum dos casos acima (não é
+        // nenhum dos tokens de um só carácter, não é dígito, não é
+        // letra ASCII nem '_'). Isto acontece, por exemplo, com
+        // letras acentuadas ou outros bytes não-ASCII fora de uma
+        // string ou de um comentário '#'. Sem este caso, 'pos'
+        // nunca avançava e o ciclo ficava preso para sempre neste
+        // mesmo byte. Em vez disso, emite-se um token inválido de
+        // um byte e avança-se, para que o parser rejeite a entrada
+        // com um erro em vez do interpretador ficar bloqueado.
+        tokens.push_back({&input[pos], 1, Token::TokenType::INVALID});
+        pos++;
     }
 
     tokens.push_back({nullptr,0,Token::TokenType::END_OF_FILE});

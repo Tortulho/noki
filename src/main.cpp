@@ -9,10 +9,12 @@
 #include "runner.hpp"
 #include <fstream>
 #include <iterator>
+#include <filesystem>
+#include <system_error>
 
-int main(int argc, char const *argv[])
+static int runNoki(int argc, char const *argv[])
 {
-    std::cout << "Noki DEVMODE v1.1.2 'Classes'\n";
+    //std::cout << "Noki DEVMODE v2.1 'Iterators'\n";
 
     if (argc == 1) {
         //MODO REPL
@@ -39,7 +41,23 @@ int main(int argc, char const *argv[])
         }
     } else {
         //MODO LER DE UM FILE
-        std::ifstream file(argv[1]);
+        const std::filesystem::path sourcePath =
+            std::filesystem::weakly_canonical(
+                std::filesystem::absolute(argv[1])
+            );
+
+        std::ifstream file(sourcePath);
+
+        if (!file.is_open())
+        {
+            throw std::runtime_error(
+                "Unable to open Noki source file: " +
+                sourcePath.string()
+            );
+        }
+
+        // Imports in this script are resolved relative to this file first.
+        runtime.global.setModuleName(sourcePath.generic_string());
 
         std::string source{
             std::istreambuf_iterator<char>(file),
@@ -61,5 +79,19 @@ int main(int argc, char const *argv[])
         std::cout << "Program executed.\n";
 
         return EXIT_SUCCESS;
+    }
+}
+
+int main(int argc, char const *argv[])
+{
+    try
+    {
+        return runNoki(argc, argv);
+    }
+    catch (const std::exception& error)
+    {
+        std::cout.flush();
+        std::cerr << "RUNTIME ERROR: " << error.what() << "\n";
+        return EXIT_FAILURE;
     }
 }

@@ -5,7 +5,11 @@
 #include <string>
 #include <iostream>
 #include <charconv>
+#include <limits>
+#include <stdexcept>
 #include "runtime.hpp"
+#include "runtimevalRange.hpp"
+#include "runtimeobjectReference.hpp"
 
 #define argc args.size()
 
@@ -135,6 +139,65 @@ RuntimeValue builtin::toString(const std::vector<RuntimeValue>& args) {
 
 }
 
+RuntimeValue builtin::range(const std::vector<RuntimeValue>& args)
+{
+    int64_t start = 0;
+    int64_t stop = 0;
+    int64_t step = 1;
+
+    if (args.size() == 1)
+    {
+        if (!args[0].is<int64_t>())
+        {
+            throw std::runtime_error(
+                "range(stop) expects one integer argument."
+            );
+        }
+
+        stop = args[0].get<int64_t>();
+    }
+    else if (args.size() == 2 || args.size() == 3)
+    {
+        if (!args[0].is<int64_t>() || !args[1].is<int64_t>())
+        {
+            throw std::runtime_error(
+                "range(start, stop, step) expects integer arguments."
+            );
+        }
+
+        start = args[0].get<int64_t>();
+        stop = args[1].get<int64_t>();
+
+        if (args.size() == 3)
+        {
+            if (!args[2].is<int64_t>())
+            {
+                throw std::runtime_error(
+                    "range step must be an integer."
+                );
+            }
+
+            step = args[2].get<int64_t>();
+        }
+    }
+    else
+    {
+        throw std::runtime_error(
+            "range expects one, two or three integer arguments."
+        );
+    }
+
+    auto range = runtime.objects.createObject<RuntimeRange>(
+        runtime.getRangeTypeID(),
+        start,
+        stop,
+        step
+    );
+
+    return RuntimeValue::fromObject(std::move(range));
+}
+
+
 
 const BuiltinEntry* builtin::findFunction(const std::string& name)
 {
@@ -177,10 +240,21 @@ RuntimeValue builtin::type(const std::vector<RuntimeValue>& args) {
     {
         const RuntimeObject* object = value.getObject();
 
-        const RuntimeObjectType* type = runtime.objects.findType(object->getTypeID());
+        if (object == nullptr)
+            return RuntimeValue("null");
 
-        // obter o nome do tipo
-        return RuntimeValue(type->getName());
+        // Object references are transparent for language-level type
+        // inspection: type(this) reports the referenced Noki class,
+        // not the internal reference-wrapper implementation.
+        object = resolveRuntimeObjectReference(object);
+
+        const RuntimeObjectType* objectType =
+            runtime.objects.findType(object->getTypeID());
+
+        if (objectType == nullptr)
+            return RuntimeValue(nullptr);
+
+        return RuntimeValue(objectType->getName());
     }
 
     return RuntimeValue("null");
@@ -197,12 +271,9 @@ RuntimeValue builtin::isInt(const std::vector<RuntimeValue>& args) {
 }
 
 RuntimeValue builtin::isFloat(const std::vector<RuntimeValue>& args) {
-    //std::cout << "DEBUG: IS FLOAT";
     
     if (argc != 1) return RuntimeValue(nullptr);
     const RuntimeValue& value = args[0];
-
-    //std::cout << "DEBUG: IS FLOAT";
 
     if (value.is<double>())
         return RuntimeValue(true);
@@ -240,29 +311,17 @@ RuntimeValue builtin::isNull(const std::vector<RuntimeValue>& args) {
     return RuntimeValue(false);
 }
 
-// RuntimeValue builtin::sqrt(const std::vector<RuntimeValue>& args) {
-
-//     if (argc != 1) return nullptr;
-
-//     double val;
-
-//     if (args[0].is<int64_t>()) {
-//         int64_t num = args[0].get<int64_t>();
-//         num = 
-//     }
-
-// }
-
-
 const std::unordered_map<std::string,BuiltinEntry> builtin::funcs =
 {
     {"say", {builtin::println}},
     {"println", {builtin::println}},
     {"print", {builtin::print}},
     {"getInput", {builtin::getInput}},
+    {"input", {builtin::getInput}},
     {"int", {builtin::toInt}},
     {"float", {builtin::toFloat}},
     {"string", {builtin::toString}},
+    {"range", {builtin::range}},
     {"type", {builtin::type}},
     {"isInt", {builtin::isInt}},
     {"isFloat", {builtin::isFloat}},

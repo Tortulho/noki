@@ -9,6 +9,16 @@
 #include <iterator>
 #include <vector>
 #include <exception>
+#include <cstdlib>
+#include <filesystem>
+#include <system_error>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#endif
 
 #include "ast.hpp"
 #include "environment.hpp"
@@ -39,10 +49,77 @@ marcar imported
 
 */
 
+namespace
+{
+    namespace fs = std::filesystem;
+
+    /*
+     * Obtém o caminho do executável em execução, não o diretório
+     * de trabalho a partir do qual o utilizador lançou o Noki.
+     */
+    fs::path getExecutablePath()
+    {
+#ifdef _WIN32
+        std::vector<wchar_t> buffer(32768);
+
+        const DWORD length = GetModuleFileNameW(
+            nullptr,
+            buffer.data(),
+            static_cast<DWORD>(buffer.size())
+        );
+
+        if (length == 0 || length >= buffer.size())
+        {
+            throw std::runtime_error(
+                "Unable to determine Noki executable path."
+            );
+        }
+
+        return fs::path(
+            std::wstring(buffer.data(), length)
+        );
+#elif defined(__linux__)
+        std::error_code error;
+
+        fs::path executable = fs::read_symlink(
+            "/proc/self/exe",
+            error
+        );
+
+        if (error)
+        {
+            throw std::runtime_error(
+                "Unable to determine Noki executable path: " +
+                error.message()
+            );
+        }
+
+        return fs::weakly_canonical(executable);
+#else
+        throw std::runtime_error(
+            "Automatic Noki path detection is not supported on this platform. "
+            "Set NOKI_HOME to the Noki project or installation directory."
+        );
+#endif
+    }
+
+    bool isNokiRoot(const fs::path& path)
+    {
+        std::error_code error;
+
+        const fs::path libraryDirectory =
+            path / "nokilibs" / "libnoki";
+
+        return fs::is_directory(libraryDirectory, error) && !error;
+    }
+}
+
 LibraryManager::LibraryManager(
-    RuntimeObjectManager& objectManager
+    RuntimeObjectManager& objectManager,
+    FunctionRegistry& functionRegistry
 )
-    : objectManager(objectManager)
+    : objectManager(objectManager),
+      functionRegistry(functionRegistry)
 {}
 
 void LibraryManager::registerLibrary(Library library)
@@ -138,35 +215,170 @@ bool LibraryManager::isImported(const std::string& name) const
     return true;
 }
 
+std::filesystem::path LibraryManager::resolveNokiRoot()
+{
+    namespace fs = std::filesystem;
+
+    // 1. Explicit path: useful for custom installations and WSL.
+    if (const char* environment = std::getenv("NOKI_HOME"))
+    {
+        if (*environment != '\0')
+        {
+            std::error_code error;
+            fs::path root = fs::weakly_canonical(
+                fs::absolute(fs::path(environment)),
+                error
+            );
+
+            if (error || !isNokiRoot(root))
+            {
+                throw std::runtime_error(
+                    "NOKI_HOME does not point to a valid Noki root "
+                    "(expected nokilibs/libnoki): " +
+                    std::string(environment)
+                );
+            }
+
+            return root;
+        }
+    }
+
+    // 2. Automatic detection: executable directory, then its parents.
+    fs::path current = getExecutablePath().parent_path();
+
+    while (!current.empty())
+    {
+        if (isNokiRoot(current))
+            return fs::weakly_canonical(current);
+
+        const fs::path parent = current.parent_path();
+
+        if (parent == current)
+            break;
+
+        current = parent;
+    }
+
+    // 3. Development fallback: current working directory and its parents.
+    current = fs::current_path();
+
+    while (!current.empty())
+    {
+        if (isNokiRoot(current))
+            return fs::weakly_canonical(current);
+
+        const fs::path parent = current.parent_path();
+
+        if (parent == current)
+            break;
+
+        current = parent;
+    }
+
+    throw std::runtime_error(
+        "Unable to locate Noki libraries. Expected "
+        "nokilibs/libnoki beside the executable or in a parent directory. "
+        "Set NOKI_HOME to the Noki root directory."
+    );
+}
+
 std::filesystem::path LibraryManager::resolveNokiLibrary(
     const std::string& name
 ) const
 {
-    std::filesystem::path path =
-        std::filesystem::current_path() /
-        "nokilibs" /
-        "libnoki" /
-        (name + ".noki");
+    namespace fs = std::filesystem;
 
-    if (!std::filesystem::exists(path))
+    if (name.empty())
     {
         throw std::runtime_error(
-            "Noki library not found: " +
-            path.string()
+            "Noki library name cannot be empty."
         );
     }
 
-    if (!std::filesystem::is_regular_file(path))
+    // Import names identify a module, not an arbitrary filesystem path.
+    const fs::path moduleName(name);
+
+    if (moduleName.is_absolute() ||
+        moduleName.has_parent_path() ||
+        moduleName.filename() != moduleName ||
+        name == "." ||
+        name == "..")
+    {
+        throw std::runtime_error(
+            "Invalid Noki library name: " + name
+        );
+    }
+
+    // 1. Resolve relative to the source file containing the import.
+    // Noki library environments already store their canonical source path.
+    // main.cpp sets the same information for the main script.
+    fs::path importingDirectory;
+
+    if (runtime.current != nullptr)
+    {
+        const std::string& modulePath =
+            runtime.current->getModuleName();
+
+        if (!modulePath.empty() && modulePath != "<main>")
+        {
+            std::error_code error;
+            const fs::path sourcePath =
+                fs::weakly_canonical(fs::path(modulePath), error);
+
+            if (!error && fs::is_regular_file(sourcePath, error) && !error)
+                importingDirectory = sourcePath.parent_path();
+        }
+    }
+
+    // REPL and callers without a source-file identity use the working directory.
+    if (importingDirectory.empty())
+        importingDirectory = fs::current_path();
+
+    const fs::path localPath =
+        importingDirectory / (name + ".noki");
+
+    std::error_code error;
+
+    if (fs::exists(localPath, error) && !error)
+    {
+        if (!fs::is_regular_file(localPath, error) || error)
+        {
+            throw std::runtime_error(
+                "Local Noki module is not a regular file: " +
+                localPath.string()
+            );
+        }
+
+        return fs::weakly_canonical(localPath);
+    }
+
+    // 2. Fall back to the installation-wide standard library.
+    const fs::path root = resolveNokiRoot();
+    const fs::path libraryPath =
+        root / "nokilibs" / "libnoki" / (name + ".noki");
+
+    error.clear();
+
+    if (!fs::exists(libraryPath, error) || error)
+    {
+        throw std::runtime_error(
+            "Noki module not found. Checked local path '" +
+            localPath.string() +
+            "' and library path '" +
+            libraryPath.string() + "'."
+        );
+    }
+
+    if (!fs::is_regular_file(libraryPath, error) || error)
     {
         throw std::runtime_error(
             "Noki library path is not a regular file: " +
-            path.string()
+            libraryPath.string()
         );
     }
 
-    return std::filesystem::weakly_canonical(path);
+    return fs::weakly_canonical(libraryPath);
 }
-
 
 NokiLibraryImportResult LibraryManager::importNokiLibrary(const std::string& name)
 {
@@ -216,7 +428,9 @@ NokiLibraryImportResult LibraryManager::importNokiLibrary(const std::string& nam
     auto environment =
         std::make_unique<Environment>(
             nullptr,
-            path.generic_string()
+            path.generic_string(),
+            &functionRegistry,
+            true
         );
 
     auto module =

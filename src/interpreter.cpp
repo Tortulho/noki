@@ -6,6 +6,9 @@
 #include "builtin.hpp"
 #include "builtinEntry.hpp"   
 #include "runtimevalVector.hpp"
+#include "runtimevalRange.hpp"
+#include "runtimeiterator.hpp"
+#include "runtimeobjectReference.hpp"
 #include <math.h>
 
 #include "nokiClass.hpp"
@@ -13,8 +16,10 @@
 #include "nokiModule.hpp"
 #include "runtimevalVector.hpp"
 
+#include <algorithm>
 #include <string>
 #include <utility>
+#include <vector>
 
 using TypeNode = ::TypeNode;
 
@@ -22,7 +27,7 @@ using TypeNode = ::TypeNode;
 
 static bool canAccessNokiMember(
     const ASTNode& memberDeclaration,
-    const NokiClassInstance& targetInstance
+    const NokiClass& declaringClass
 );
 
 static bool canAccessNestedNokiClass(
@@ -30,28 +35,131 @@ static bool canAccessNestedNokiClass(
     const NokiClass& nestedClass
 );
 
+// Classe cuja declaração contém o código em execução.
+// Devolve nullptr fora de métodos e inicializadores de classes.
+static const NokiClass* findExecutingNokiClass();
+
+// Disponibiliza como referências os campos visíveis à classe em
+// execução: os campos que ela declara e os campos não privados
+// declarados pelos seus ancestrais.
+static void exposeNokiFields(
+    NokiClassInstance& instance,
+    const NokiClass& executingClass
+);
+
 static const NokiClass& getCanonicalNokiClass(
     const NokiClassInstance& instance
 );
 
-static const ASTNode* findNokiClassMethod(
-    const ASTNode& declaration,
-    const std::string& methodName
+// Candidato a uma sobrecarga de método (ou de init) de uma classe
+// Noki. owner é a classe que declara esta sobrecarga em concreto,
+// podendo ser a própria classe de partida ou um dos seus ancestrais.
+struct MethodCandidate
+{
+    const ASTNode* declaration;
+
+    const std::vector<FunctionParameter>* parameters;
+
+    const NokiClass* owner;
+};
+
+// Igualdade utilizada pelo operador de pertença 'in'. Inclui valores
+// primitivos e comparação recursiva de vectors, sem alterar a semântica
+// global de RuntimeValue::comp() usada pelo restante interpretador.
+static bool valuesEqualForMembership(
+    const RuntimeValue& left,
+    const RuntimeValue& right
+)
+{
+    if (left.is<void*>() && right.is<void*>())
+        return left.get<void*>() == right.get<void*>();
+
+    if (left.isVector() && right.isVector())
+    {
+        const RuntimeValue_Vector* leftVector = left.getVector();
+        const RuntimeValue_Vector* rightVector = right.getVector();
+
+        if (leftVector == nullptr || rightVector == nullptr)
+            return leftVector == rightVector;
+
+        if (leftVector->size() != rightVector->size())
+            return false;
+
+        for (size_t i = 0; i < leftVector->size(); ++i)
+        {
+            if (!valuesEqualForMembership(
+                    leftVector->at(static_cast<int64_t>(i)),
+                    rightVector->at(static_cast<int64_t>(i))))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    return RuntimeValue::comp(
+        left,
+        right,
+        ASTNode::EQUAL
+    );
+}
+
+// Recolhe, a partir de startClass, todas as sobrecargas de
+// methodName visíveis por resolução dinâmica: para init, só as
+// declaradas na própria startClass; para os restantes métodos,
+// subindo por toda a cadeia de herança, com as sobrescritas
+// (mesma assinatura numa classe mais derivada) a ocultar a
+// declaração do ancestral. Se methodName não existir, devolve um
+// vetor vazio (sem exceção), para que o chamador o use também como
+// verificação de existência antes de decidir despachar a chamada.
+static std::vector<MethodCandidate> collectNokiMethodCandidates(
+    const NokiClass& startClass,
+    const std::string& methodName,
+    bool isInit
 );
+
 
 static const ASTNode* findNokiFieldDeclaration(
     const ASTNode& declaration,
     const std::string& fieldName
+);
+
+// Procura o campo na classe indicada e nos seus ancestrais.
+// Em declaringClass fica a classe que declara o campo encontrado.
+static const ASTNode* findNokiFieldDeclaration(
+    const NokiClass& startClass,
+    const std::string& fieldName,
+    const NokiClass*& declaringClass
 );
 
 static const ASTNode* findNokiFieldDeclaration(
     const NokiClassInstance& instance,
-    const std::string& fieldName
+    const std::string& fieldName,
+    const NokiClass*& declaringClass
 );
 
+// classTypeName só é lido quando fieldType é CLASSTYPE: o nome da
+// classe Noki declarada como tipo (ver ast_newClassFieldDeclaration
+// e FunctionParameter::getClassTypeName). declaringClass é a classe
+// que declarou esse campo ou parâmetro — o nome é sempre resolvido
+// no módulo onde foi escrito, nunca no do chamador.
 static bool nokiFieldTypeMatches(
     TypeNode fieldType,
+    const std::string& classTypeName,
+    const NokiClass& declaringClass,
     const RuntimeValue& value
+);
+
+// Resolve o nome de um tipo de classe (campo ou parâmetro
+// declarado como 'Animal : x') no ambiente do módulo de
+// declaringClass — o mesmo ambiente onde essa classe foi
+// declarada, para que o nome seja sempre lido à luz de onde o
+// campo ou parâmetro foi escrito, nunca à luz de onde é usado.
+// Lança exceção se o nome não existir ou não for uma classe Noki.
+static const NokiClass& resolveNokiClassType(
+    const std::string& className,
+    const NokiClass& declaringClass
 );
 
 static bool canAccessNestedNokiClass(
@@ -78,17 +186,25 @@ static bool canAccessNestedNokiClass(
     if (runtime.current == nullptr)
         return false;
 
-    auto* activeInstance =
-        dynamic_cast<NokiClassInstance*>(
-            runtime.current->getExecutionReceiver()
-        );
+    const NokiClass* executingClass =
+        findExecutingNokiClass();
 
-    if (activeInstance == nullptr)
+    if (executingClass == nullptr)
         return false;
 
-    return
-        activeInstance->getCanonicalDefinitionID() ==
-        parentClass.getCanonicalDefinitionID();
+    // private: apenas a própria classe exterior.
+    if (
+        declaration.accessModifier ==
+        ASTNode::AccessModifier::PRIVATE
+    )
+    {
+        return
+            executingClass->getCanonicalDefinitionID() ==
+            parentClass.getCanonicalDefinitionID();
+    }
+
+    // protected: a classe exterior e as suas derivadas.
+    return executingClass->isSameOrDerivedFrom(parentClass);
 }
 
 #define LEFTPARTOFTREE children[0]
@@ -158,39 +274,31 @@ RuntimeValue* Interpreter::resolveLValue(const ASTNode& node, FlowControl& contr
             return nullptr;
         }
 
-        RuntimeValue* receiver =
-            resolveLValue(*node.children[0], control);
-
-        if (control == FlowControl::EXIT)
-            return nullptr;
+        NokiClassInstance* instance = nullptr;
+        const NokiClass* declaringClass = nullptr;
+        const ASTNode* fieldDeclaration = nullptr;
 
         if (
-            receiver == nullptr ||
-            !receiver->isObject()
+            !resolveNokiFieldAccess(
+                node,
+                control,
+                instance,
+                fieldDeclaration,
+                declaringClass
+            )
         )
         {
             return nullptr;
         }
 
-        auto* instance =
-            dynamic_cast<NokiClassInstance*>(
-                receiver->getObject()
-            );
-
-        if (instance == nullptr)
+        if (control == FlowControl::EXIT)
             return nullptr;
 
         const std::string fieldName(
             node.children[1]->getString()
         );
 
-        const ASTNode* fieldDeclaration =
-            findNokiFieldDeclaration(
-                *instance,
-                fieldName
-            );
-
-        if (fieldDeclaration == nullptr)
+        if (fieldDeclaration == nullptr || declaringClass == nullptr)
         {
             throw std::runtime_error(
                 "Field '" + fieldName +
@@ -198,7 +306,7 @@ RuntimeValue* Interpreter::resolveLValue(const ASTNode& node, FlowControl& contr
             );
         }
 
-        if (!canAccessNokiMember(*fieldDeclaration, *instance))
+        if (!canAccessNokiMember(*fieldDeclaration, *declaringClass))
         {
             throw std::runtime_error(
                 "Access denied to field '" + fieldName + "'."
@@ -219,6 +327,141 @@ RuntimeValue* Interpreter::resolveLValue(const ASTNode& node, FlowControl& contr
     }
 
     return nullptr;
+}
+
+bool Interpreter::resolveNokiFieldAccess(
+    const ASTNode& node,
+    FlowControl& control,
+    NokiClassInstance*& outInstance,
+    const ASTNode*& outFieldDeclaration,
+    const NokiClass*& outDeclaringClass
+)
+{
+    outInstance = nullptr;
+    outFieldDeclaration = nullptr;
+    outDeclaringClass = nullptr;
+
+    const std::string fieldName(
+        node.children[1]->getString()
+    );
+
+    if (
+        node.children[0]->getType() == TypeNode::VARIABLE &&
+        node.children[0]->getString() == "super"
+    )
+    {
+        /*
+         * 'super.campo' lê (ou escreve, via o mesmo ponteiro) o
+         * campo tal como é visto a partir da classe base da classe
+         * que declara o método em execução, e não a partir da
+         * classe real da instância. O armazenamento é o mesmo de
+         * sempre: cada campo existe uma única vez na instância,
+         * mesmo quando herdado, por isso isto não dá acesso a
+         * nenhum valor que 'campo' não desse — só exige que o campo
+         * seja herdado de um ancestral, e resolve o acesso
+         * (private/protected) a partir desse ancestral, não da
+         * classe que está a executar.
+         */
+        if (runtime.current == nullptr)
+        {
+            throw std::runtime_error(
+                "'super' used outside a Noki method."
+            );
+        }
+
+        outInstance =
+            dynamic_cast<NokiClassInstance*>(
+                runtime.current->getExecutionReceiver()
+            );
+
+        const NokiClass* executingClass =
+            findExecutingNokiClass();
+
+        if (outInstance == nullptr || executingClass == nullptr)
+        {
+            throw std::runtime_error(
+                "'super' used outside a Noki method."
+            );
+        }
+
+        const NokiClass* baseClass =
+            executingClass->getBaseDefinition();
+
+        if (baseClass == nullptr)
+        {
+            throw std::runtime_error(
+                "Noki class '" +
+                executingClass->getClassName() +
+                "' has no base class."
+            );
+        }
+
+        outFieldDeclaration =
+            findNokiFieldDeclaration(
+                *baseClass,
+                fieldName,
+                outDeclaringClass
+            );
+
+        return true;
+    }
+
+    RuntimeValue evaluatedReceiver;
+    RuntimeValue* receiver = nullptr;
+
+    if (node.children[0]->getType() == TypeNode::THIS)
+    {
+        EvalResult receiverResult = eval(*node.children[0]);
+
+        if (receiverResult.control == FlowControl::EXIT)
+        {
+            control = FlowControl::EXIT;
+            return false;
+        }
+
+        if (receiverResult.control != FlowControl::NONE)
+        {
+            throw std::runtime_error(
+                "Invalid control flow while resolving 'this'."
+            );
+        }
+
+        evaluatedReceiver = std::move(receiverResult.value);
+        receiver = &evaluatedReceiver;
+    }
+    else
+    {
+        receiver = resolveLValue(*node.children[0], control);
+    }
+
+    if (control == FlowControl::EXIT)
+        return false;
+
+    if (
+        receiver == nullptr ||
+        !receiver->isObject()
+    )
+    {
+        return false;
+    }
+
+    RuntimeObject* receiverObject =
+        resolveRuntimeObjectReference(receiver->getObject());
+
+    outInstance =
+        dynamic_cast<NokiClassInstance*>(receiverObject);
+
+    if (outInstance == nullptr)
+        return false;
+
+    outFieldDeclaration =
+        findNokiFieldDeclaration(
+            *outInstance,
+            fieldName,
+            outDeclaringClass
+        );
+
+    return true;
 }
 
 EvalResult Interpreter::eval(const ASTNode& node)
@@ -283,6 +526,40 @@ EvalResult Interpreter::eval(const ASTNode& node)
             return evalBinary(node);
         case TypeNode::VARIABLE:
             return evalVar(node);
+
+        case TypeNode::THIS:
+        {
+            if (runtime.current == nullptr)
+            {
+                throw std::runtime_error(
+                    "'this' used outside a Noki class method or initializer."
+                );
+            }
+
+            RuntimeObject* receiver =
+                runtime.current->getExecutionReceiver();
+
+            auto* instance =
+                dynamic_cast<NokiClassInstance*>(receiver);
+
+            if (instance == nullptr)
+            {
+                throw std::runtime_error(
+                    "'this' used outside a Noki class instance context."
+                );
+            }
+
+            auto reference =
+                runtime.objects.createObject<RuntimeObjectReference>(
+                    runtime.getObjectReferenceTypeID(),
+                    instance->getInstanceID()
+                );
+
+            return {
+                RuntimeValue::fromObject(std::move(reference)),
+                FlowControl::NONE
+            };
+        }
         case TypeNode::ASSIGNMENT:
             return evalAssign(node);
         case TypeNode::UNARY_EXPR:
@@ -310,6 +587,8 @@ EvalResult Interpreter::eval(const ASTNode& node)
             return evalIf(node);
         case TypeNode::WHILE:
             return evalWhile(node);
+        case TypeNode::FOR:
+            return evalFor(node);
         case TypeNode::MEMBER_ACCESS:
             return evalMemberAccess(node);
         case TypeNode::IMPORT:
@@ -357,6 +636,9 @@ EvalResult Interpreter::eval(const ASTNode& node)
 
         case TypeNode::CLASS_DECLARATION:
             return evalClassDeclaration(node);
+
+        case TypeNode::CLASS_BASE_INIT:
+            return evalClassBaseInit(node);
 
         case TypeNode::EXIT:
             return {
@@ -560,6 +842,50 @@ EvalResult Interpreter::evalBinary(const ASTNode& node) {
     case ASTNode::GREATER_EQUAL:
         return {RuntimeValue(bool(RuntimeValue::comp(left,right,node.getOp()))),FlowControl::NONE};
 
+    case ASTNode::IN:
+    {
+        if (right.isObject())
+        {
+            const auto* range =
+                dynamic_cast<const RuntimeRange*>(right.getObject());
+
+            if (range != nullptr)
+            {
+                if (!left.is<int64_t>())
+                    return {RuntimeValue(false), FlowControl::NONE};
+
+                return {
+                    RuntimeValue(range->contains(left.get<int64_t>())),
+                    FlowControl::NONE
+                };
+            }
+        }
+
+        if (!right.isVector())
+        {
+            throw std::runtime_error(
+                "The right operand of 'in' must be a vector or Range."
+            );
+        }
+
+        const RuntimeValue_Vector* values = right.getVector();
+
+        if (values == nullptr)
+            return {RuntimeValue(false), FlowControl::NONE};
+
+        for (size_t i = 0; i < values->size(); ++i)
+        {
+            if (valuesEqualForMembership(
+                    left,
+                    values->at(static_cast<int64_t>(i))))
+            {
+                return {RuntimeValue(true), FlowControl::NONE};
+            }
+        }
+
+        return {RuntimeValue(false), FlowControl::NONE};
+    }
+
     default:
         return {RuntimeValue(nullptr),FlowControl::NONE};
     }
@@ -624,41 +950,11 @@ EvalResult Interpreter::evalAssign(const ASTNode& node)
 
     if (target.getType() == TypeNode::MEMBER_ACCESS)
     {
-        FlowControl control = FlowControl::NONE;
-
-        RuntimeValue* targetValue =
-            resolveLValue(target, control);
-
-        if (control == FlowControl::EXIT)
-        {
-            return {
-                RuntimeValue(nullptr),
-                FlowControl::EXIT
-            };
-        }
-
-        if (targetValue == nullptr)
-        {
-            throw std::runtime_error(
-                "Invalid Noki class field assignment."
-            );
-        }
-
-        // Recuperar o campo declarado para validar o tipo.
-        RuntimeValue* receiverValue =
-            resolveLValue(*target.children[0], control);
-
-        if (control == FlowControl::EXIT)
-        {
-            return {
-                RuntimeValue(nullptr),
-                FlowControl::EXIT
-            };
-        }
-
         if (
-            receiverValue == nullptr ||
-            !receiverValue->isObject()
+            target.children.size() != 2 ||
+            target.children[0] == nullptr ||
+            target.children[1] == nullptr ||
+            target.children[1]->getType() != TypeNode::VARIABLE
         )
         {
             throw std::runtime_error(
@@ -666,29 +962,40 @@ EvalResult Interpreter::evalAssign(const ASTNode& node)
             );
         }
 
-        auto* instance =
-            dynamic_cast<NokiClassInstance*>(
-                receiverValue->getObject()
-            );
+        FlowControl control = FlowControl::NONE;
 
-        if (instance == nullptr)
+        NokiClassInstance* instance = nullptr;
+        const NokiClass* declaringClass = nullptr;
+        const ASTNode* fieldDeclaration = nullptr;
+
+        if (
+            !resolveNokiFieldAccess(
+                target,
+                control,
+                instance,
+                fieldDeclaration,
+                declaringClass
+            )
+        )
         {
             throw std::runtime_error(
-                "Assignment target is not a Noki class instance."
+                "Invalid Noki class field assignment."
             );
+        }
+
+        if (control == FlowControl::EXIT)
+        {
+            return {
+                RuntimeValue(nullptr),
+                FlowControl::EXIT
+            };
         }
 
         const std::string fieldName(
             target.children[1]->getString()
         );
 
-        const ASTNode* fieldDeclaration =
-            findNokiFieldDeclaration(
-                *instance,
-                fieldName
-            );
-
-        if (fieldDeclaration == nullptr)
+        if (fieldDeclaration == nullptr || declaringClass == nullptr)
         {
             throw std::runtime_error(
                 "Field '" + fieldName +
@@ -696,9 +1003,32 @@ EvalResult Interpreter::evalAssign(const ASTNode& node)
             );
         }
 
+        if (!canAccessNokiMember(*fieldDeclaration, *declaringClass))
+        {
+            throw std::runtime_error(
+                "Access denied to field '" + fieldName + "'."
+            );
+        }
+
+        const TypeNode fieldType =
+            fieldDeclaration->getTypeNode();
+
+        const std::string fieldClassTypeName =
+            (
+                fieldType == TypeNode::CLASSTYPE &&
+                fieldDeclaration->children.size() == 3 &&
+                fieldDeclaration->children[2] != nullptr
+            )
+                ? std::string(
+                    fieldDeclaration->children[2]->getString()
+                  )
+                : std::string();
+
         if (
             !nokiFieldTypeMatches(
-                fieldDeclaration->getTypeNode(),
+                fieldType,
+                fieldClassTypeName,
+                *declaringClass,
                 value
             )
         )
@@ -706,6 +1036,16 @@ EvalResult Interpreter::evalAssign(const ASTNode& node)
             throw std::runtime_error(
                 "Assignment type mismatch for Noki field '" +
                 fieldName + "'."
+            );
+        }
+
+        RuntimeValue* targetValue =
+            instance->findField(fieldName);
+
+        if (targetValue == nullptr)
+        {
+            throw std::runtime_error(
+                "Noki class field storage is inconsistent."
             );
         }
 
@@ -737,6 +1077,663 @@ EvalResult Interpreter::evalVar(const ASTNode& node)
     return {*value,FlowControl::NONE};
 }
 
+EvalResult Interpreter::createFunctionReference(const ASTNode& node)
+{
+    if (node.children.size() != 2 || node.children[1] == nullptr)
+    {
+        throw std::runtime_error(
+            "ref() expects exactly one function call expression."
+        );
+    }
+
+    const ASTNode& capturedCall = *node.children[1];
+    if (capturedCall.getType() != TypeNode::FUNCTION_CALL ||
+        capturedCall.children.empty() ||
+        capturedCall.children[0] == nullptr)
+    {
+        throw std::runtime_error(
+            "ref() expects a call such as ref(function(arguments))."
+        );
+    }
+
+    const ASTNode& functionTarget = *capturedCall.children[0];
+    FunctionRefKind kind = FunctionRefKind::NOKI;
+    NokiFunctionID functionID = FunctionRegistry::INVALID_ID;
+    std::string builtinName;
+    NokiFunction* nokiFunction = nullptr;
+    FunctionRef* existingReference = nullptr;
+
+    // A partial reference can be extended from a variable, field or
+    // vector element that already contains a FunctionRef.
+    RuntimeValue* existingValue = nullptr;
+    FlowControl targetControl = FlowControl::NONE;
+
+    if (functionTarget.getType() == TypeNode::VARIABLE)
+    {
+        existingValue = runtime.current->findVar(
+            std::string(functionTarget.getString())
+        );
+    }
+    else if (functionTarget.getType() == TypeNode::INDEX)
+    {
+        existingValue = resolveLValue(functionTarget, targetControl);
+    }
+    else if (functionTarget.getType() == TypeNode::MEMBER_ACCESS)
+    {
+        NokiClassInstance* receiver = nullptr;
+        const ASTNode* fieldDeclaration = nullptr;
+        const NokiClass* declaringClass = nullptr;
+
+        if (resolveNokiFieldAccess(
+                functionTarget,
+                targetControl,
+                receiver,
+                fieldDeclaration,
+                declaringClass
+            ) && fieldDeclaration != nullptr)
+        {
+            existingValue = resolveLValue(functionTarget, targetControl);
+        }
+    }
+
+    if (targetControl == FlowControl::EXIT)
+        return {RuntimeValue(nullptr), FlowControl::EXIT};
+
+    if (existingValue != nullptr && existingValue->isObject())
+    {
+        RuntimeObject* resolved = resolveRuntimeObjectReference(
+            existingValue->getObject()
+        );
+        existingReference = dynamic_cast<FunctionRef*>(resolved);
+    }
+
+    if (existingReference != nullptr)
+    {
+        kind = existingReference->getKind();
+        functionID = existingReference->getFunctionID();
+        builtinName = existingReference->getBuiltinName();
+    }
+    else if (functionTarget.getType() == TypeNode::VARIABLE)
+    {
+        const std::string targetName(functionTarget.getString());
+        const BuiltinEntry* builtinEntry = builtin::findFunction(targetName);
+
+        if (builtinEntry != nullptr)
+        {
+            if (!std::holds_alternative<BuiltinFunc>(builtinEntry->function))
+            {
+                throw std::runtime_error(
+                    "ref() does not support mutable builtin functions."
+                );
+            }
+
+            kind = FunctionRefKind::NATIVE;
+            builtinName = targetName;
+        }
+        else
+        {
+            nokiFunction = runtime.current->findNokiFunction(targetName);
+            if (nokiFunction == nullptr)
+            {
+                throw std::runtime_error(
+                    "ref(): function '" + targetName + "' was not found."
+                );
+            }
+
+            functionID = runtime.current->findNokiFunctionID(targetName);
+            if (functionID == FunctionRegistry::INVALID_ID)
+            {
+                throw std::runtime_error(
+                    "ref(): function '" + targetName +
+                    "' is not registered for safe referencing."
+                );
+            }
+        }
+    }
+    else if (functionTarget.getType() == TypeNode::MEMBER_ACCESS &&
+             functionTarget.children.size() == 2 &&
+             functionTarget.children[0] != nullptr &&
+             functionTarget.children[1] != nullptr &&
+             functionTarget.children[0]->getType() == TypeNode::VARIABLE &&
+             functionTarget.children[1]->getType() == TypeNode::VARIABLE)
+    {
+        // Module-qualified Noki functions: ref(module.function(args)).
+        const std::string moduleName(
+            functionTarget.children[0]->getString()
+        );
+        const std::string functionName(
+            functionTarget.children[1]->getString()
+        );
+        Library* library = runtime.libraries.findLibrary(moduleName);
+        if (library == nullptr || !runtime.libraries.isImported(moduleName))
+        {
+            throw std::runtime_error(
+                "ref(): module '" + moduleName + "' is not imported."
+            );
+        }
+
+        auto moduleIt = library->nokiModules.find(moduleName);
+        if (moduleIt == library->nokiModules.end() ||
+            moduleIt->second == nullptr ||
+            moduleIt->second->getEnvironment() == nullptr)
+        {
+            throw std::runtime_error(
+                "ref(): module '" + moduleName + "' has no Noki environment."
+            );
+        }
+
+        Environment* moduleEnvironment =
+            moduleIt->second->getEnvironment();
+        nokiFunction = moduleEnvironment->findNokiFunction(functionName);
+        functionID = moduleEnvironment->findNokiFunctionID(functionName);
+
+        if (nokiFunction == nullptr ||
+            functionID == FunctionRegistry::INVALID_ID)
+        {
+            throw std::runtime_error(
+                "ref(): function '" + moduleName + "." + functionName +
+                "' was not found."
+            );
+        }
+    }
+    else
+    {
+        throw std::runtime_error(
+            "ref() currently requires a named Noki function, builtin, "
+            "or an existing function reference."
+        );
+    }
+
+    std::vector<RuntimeValue> boundArguments;
+    size_t existingBoundCount = 0;
+
+    // Copy the existing captured values before evaluating new arguments:
+    // those evaluations may mutate the variable/field holding the wrapper.
+    if (existingReference != nullptr)
+    {
+        const auto& prior = existingReference->getBoundArguments();
+        boundArguments = prior;
+        existingBoundCount = prior.size();
+    }
+
+    const size_t newBoundCount = capturedCall.children.size() - 1;
+    boundArguments.reserve(existingBoundCount + newBoundCount);
+
+    if (kind == FunctionRefKind::NOKI)
+    {
+        const RegisteredNokiFunction* registered =
+            runtime.functions.find(functionID);
+        if (registered == nullptr || registered->function == nullptr)
+        {
+            throw std::runtime_error(
+                "ref(): the target Noki function is no longer alive."
+            );
+        }
+
+        const auto& parameters = registered->function->getParameters();
+        if (existingBoundCount + newBoundCount > parameters.size())
+        {
+            throw std::runtime_error(
+                "ref(): too many arguments were bound to function '" +
+                registered->function->getName() + "'."
+            );
+        }
+
+        for (size_t i = existingBoundCount;
+             i < existingBoundCount + newBoundCount;
+             ++i)
+        {
+            if (parameters[i].getMode() == FunctionParameterMode::MUT)
+            {
+                throw std::runtime_error(
+                    "ref(): arguments bound to 'mut' parameters are not supported."
+                );
+            }
+        }
+    }
+
+    for (size_t i = 1; i < capturedCall.children.size(); ++i)
+    {
+        if (capturedCall.children[i] == nullptr)
+            throw std::runtime_error("ref(): invalid captured argument.");
+
+        EvalResult argument = eval(*capturedCall.children[i]);
+        if (argument.control == FlowControl::EXIT)
+            return argument;
+        if (argument.control != FlowControl::NONE)
+        {
+            throw std::runtime_error(
+                "Invalid control flow in ref() captured argument."
+            );
+        }
+
+        boundArguments.push_back(std::move(argument.value));
+    }
+
+    auto reference = runtime.objects.createObject<FunctionRef>(
+        runtime.getFunctionReferenceTypeID(),
+        kind,
+        functionID,
+        std::move(builtinName),
+        std::move(boundArguments)
+    );
+
+    return {
+        RuntimeValue::fromObject(std::move(reference)),
+        FlowControl::NONE
+    };
+}
+
+EvalResult Interpreter::invokeNokiFunction(
+    NokiFunction& function,
+    std::vector<RuntimeValue> arguments,
+    std::vector<RuntimeValue*> argumentReferences
+)
+{
+    const auto& parameters = function.getParameters();
+    const size_t parameterCount = parameters.size();
+
+    if (arguments.size() != parameterCount ||
+        argumentReferences.size() != parameterCount)
+    {
+        throw std::runtime_error(
+            "Noki function '" + function.getName() +
+            "' received an invalid internal argument list."
+        );
+    }
+
+    // All call paths (direct, module-qualified and FunctionRef) use
+    // the same type validation and parameter binding rules.
+    for (size_t i = 0; i < parameterCount; ++i)
+    {
+        const FunctionParameter& parameter = parameters[i];
+        RuntimeValue* value = parameter.getMode() == FunctionParameterMode::MUT
+            ? argumentReferences[i]
+            : &arguments[i];
+
+        if (value == nullptr)
+        {
+            throw std::runtime_error(
+                "Noki function '" + function.getName() +
+                "' parameter '" + parameter.getName() +
+                "' requires a mutable lvalue."
+            );
+        }
+
+        bool valid = false;
+        switch (parameter.getType())
+        {
+            case TypeNode::ANYVALUE:
+                valid = true;
+                break;
+
+            case TypeNode::INT:
+                valid = value->is<int64_t>();
+                break;
+
+            case TypeNode::FLOAT:
+                valid = value->is<double>();
+                break;
+
+            case TypeNode::BOOL:
+                valid = value->is<bool>();
+                break;
+
+            case TypeNode::STRING:
+                valid = value->is<std::string>();
+                break;
+
+            case TypeNode::VECTOR:
+                valid = value->isVector();
+                break;
+
+            case TypeNode::FUNCTION_TYPE:
+                if (value->isObject())
+                {
+                    const RuntimeObject* object =
+                        resolveRuntimeObjectReference(value->getObject());
+                    valid = dynamic_cast<const FunctionRef*>(object) != nullptr;
+                }
+                break;
+
+            case TypeNode::CLASSTYPE:
+            {
+                // null is accepted by class-typed parameters, matching
+                // the existing Noki function-call semantics.
+                if (value->is<void*>())
+                {
+                    valid = true;
+                    break;
+                }
+
+                const RuntimeObject* object = value->isObject()
+                    ? resolveRuntimeObjectReference(value->getObject())
+                    : nullptr;
+                const auto* instance =
+                    dynamic_cast<const NokiClassInstance*>(object);
+
+                if (instance == nullptr)
+                    break;
+
+                RuntimeValue* classValue = runtime.current->findVar(
+                    parameter.getClassTypeName()
+                );
+                const RuntimeObject* classObject =
+                    classValue != nullptr && classValue->isObject()
+                        ? resolveRuntimeObjectReference(classValue->getObject())
+                        : nullptr;
+                const auto* expectedClass =
+                    dynamic_cast<const NokiClass*>(classObject);
+
+                if (expectedClass == nullptr)
+                {
+                    throw std::runtime_error(
+                        "Class type '" + parameter.getClassTypeName() +
+                        "' is not defined."
+                    );
+                }
+
+                valid = getCanonicalNokiClass(*instance)
+                    .isSameOrDerivedFrom(*expectedClass);
+                break;
+            }
+
+            default:
+                valid = false;
+                break;
+        }
+
+        if (!valid)
+        {
+            std::string expectedTypeName;
+            switch (parameter.getType())
+            {
+                case TypeNode::ANYVALUE: expectedTypeName = "any"; break;
+                case TypeNode::INT: expectedTypeName = "int"; break;
+                case TypeNode::FLOAT: expectedTypeName = "float"; break;
+                case TypeNode::BOOL: expectedTypeName = "bool"; break;
+                case TypeNode::STRING: expectedTypeName = "string"; break;
+                case TypeNode::VECTOR: expectedTypeName = "vector"; break;
+                case TypeNode::FUNCTION_TYPE: expectedTypeName = "func"; break;
+                case TypeNode::CLASSTYPE:
+                    expectedTypeName = parameter.getClassTypeName();
+                    break;
+                default: expectedTypeName = "unknown"; break;
+            }
+
+            throw std::runtime_error(
+                "Noki function '" + function.getName() +
+                "' parameter '" + parameter.getName() +
+                "' expected type " + expectedTypeName + "."
+            );
+        }
+    }
+
+    Environment* baseEnvironment = runtime.current;
+    if (baseEnvironment == nullptr)
+        throw std::runtime_error("Noki function has no execution environment.");
+
+    runtime.pushEnvironment();
+
+    struct FunctionEnvironmentGuard
+    {
+        Runtime& runtime;
+        Environment* base;
+
+        ~FunctionEnvironmentGuard()
+        {
+            while (runtime.current != nullptr &&
+                   runtime.current != base &&
+                   runtime.current != &runtime.global)
+            {
+                runtime.popEnvironment();
+            }
+
+            runtime.current = base;
+        }
+    } environmentGuard{runtime, baseEnvironment};
+
+    runtime.current->setExecutionReceiver(nullptr);
+
+    for (size_t i = 0; i < parameterCount; ++i)
+    {
+        const FunctionParameter& parameter = parameters[i];
+        if (parameter.getMode() == FunctionParameterMode::MUT)
+        {
+            runtime.current->createReference(
+                parameter.getName(), argumentReferences[i]
+            );
+        }
+        else if (parameter.getMode() == FunctionParameterMode::CONST)
+        {
+            runtime.current->createConst(
+                parameter.getName(), std::move(arguments[i])
+            );
+        }
+        else
+        {
+            runtime.current->createVar(
+                parameter.getName(), std::move(arguments[i])
+            );
+        }
+    }
+
+    EvalResult result = eval(function.getBody());
+
+    if (result.control == FlowControl::EXIT)
+        return result;
+
+    if (result.control == FlowControl::RETURN)
+        return {std::move(result.value), FlowControl::NONE};
+
+    if (result.control == FlowControl::BREAK ||
+        result.control == FlowControl::CONTINUE)
+    {
+        throw std::runtime_error(
+            "Invalid break or continue outside of a while loop."
+        );
+    }
+
+    return {RuntimeValue(nullptr), FlowControl::NONE};
+}
+
+EvalResult Interpreter::callFunctionReference(
+    const ASTNode& callNode,
+    FunctionRef& functionReference
+)
+{
+    // Snapshot the wrapper before evaluating call-site arguments. An argument
+    // expression may reassign the variable/field/vector slot that contained
+    // this FunctionRef, destroying the wrapper while this call is in progress.
+    const FunctionRefKind referenceKind = functionReference.getKind();
+    const NokiFunctionID functionID = functionReference.getFunctionID();
+    const std::string builtinName = functionReference.getBuiltinName();
+    const std::vector<RuntimeValue> boundArguments =
+        functionReference.getBoundArguments();
+    const size_t suppliedCount = callNode.children.size() - 1;
+
+    if (referenceKind == FunctionRefKind::NATIVE)
+    {
+        std::vector<RuntimeValue> arguments;
+        arguments.reserve(boundArguments.size() + suppliedCount);
+        arguments.insert(
+            arguments.end(), boundArguments.begin(), boundArguments.end()
+        );
+
+        for (size_t i = 1; i < callNode.children.size(); ++i)
+        {
+            if (callNode.children[i] == nullptr)
+                throw std::runtime_error("Invalid function reference argument.");
+
+            EvalResult argument = eval(*callNode.children[i]);
+            if (argument.control == FlowControl::EXIT)
+                return argument;
+            if (argument.control != FlowControl::NONE)
+            {
+                throw std::runtime_error(
+                    "Invalid control flow in function reference argument."
+                );
+            }
+
+            arguments.push_back(std::move(argument.value));
+        }
+
+        const BuiltinEntry* entry = builtin::findFunction(builtinName);
+        if (entry == nullptr)
+        {
+            throw std::runtime_error(
+                "Function reference target builtin '" +
+                builtinName + "' is unavailable."
+            );
+        }
+
+        if (!std::holds_alternative<BuiltinFunc>(entry->function))
+        {
+            throw std::runtime_error(
+                "Function references to mutable builtins are not supported."
+            );
+        }
+
+        return {
+            std::get<BuiltinFunc>(entry->function)(arguments),
+            FlowControl::NONE
+        };
+    }
+
+    // Copy signature metadata before evaluating arguments. The argument
+    // expressions can execute arbitrary Noki code and may invalidate or
+    // rehash the non-owning registry, so do not retain its element pointer.
+    const RegisteredNokiFunction* registered =
+        runtime.functions.find(functionID);
+    if (registered == nullptr || registered->function == nullptr)
+    {
+        throw std::runtime_error(
+            "Function reference target is no longer alive."
+        );
+    }
+
+    NokiFunction* functionPointer = registered->function;
+    std::string functionName = functionPointer->getName();
+    const std::vector<FunctionParameter> parameters =
+        functionPointer->getParameters();
+    const size_t parameterCount = parameters.size();
+    const size_t boundCount = boundArguments.size();
+
+    if (boundCount > parameterCount ||
+        suppliedCount != parameterCount - boundCount)
+    {
+        throw std::runtime_error(
+            "Function reference to '" + functionName +
+            "' expects " + std::to_string(parameterCount - boundCount) +
+            " remaining arguments, got " + std::to_string(suppliedCount) + "."
+        );
+    }
+
+    std::vector<RuntimeValue> arguments(parameterCount);
+    std::vector<RuntimeValue*> argumentReferences(parameterCount, nullptr);
+
+    for (size_t i = 0; i < boundCount; ++i)
+    {
+        if (parameters[i].getMode() == FunctionParameterMode::MUT)
+        {
+            throw std::runtime_error(
+                "FunctionRef cannot capture an argument for a 'mut' parameter."
+            );
+        }
+        arguments[i] = boundArguments[i];
+    }
+
+    // Evaluate the call-site arguments in the caller's environment.
+    // Module functions switch to their owning module only for execution.
+    for (size_t argumentIndex = 0;
+         argumentIndex < suppliedCount;
+         ++argumentIndex)
+    {
+        const size_t parameterIndex = boundCount + argumentIndex;
+        const FunctionParameter& parameter = parameters[parameterIndex];
+        const ASTNode& argumentNode = *callNode.children[argumentIndex + 1];
+
+        if (parameter.getMode() == FunctionParameterMode::MUT)
+        {
+            FlowControl control = FlowControl::NONE;
+            RuntimeValue* reference = resolveLValue(argumentNode, control);
+
+            if (control == FlowControl::EXIT)
+                return {RuntimeValue(nullptr), FlowControl::EXIT};
+
+            if (reference == nullptr)
+            {
+                throw std::runtime_error(
+                    "Function reference to '" + functionName +
+                    "' requires a mutable lvalue for parameter '" +
+                    parameter.getName() + "'."
+                );
+            }
+
+            argumentReferences[parameterIndex] = reference;
+        }
+        else
+        {
+            EvalResult argument = eval(argumentNode);
+            if (argument.control == FlowControl::EXIT)
+                return argument;
+            if (argument.control != FlowControl::NONE)
+            {
+                throw std::runtime_error(
+                    "Invalid control flow in function reference argument."
+                );
+            }
+            arguments[parameterIndex] = std::move(argument.value);
+        }
+    }
+
+    // Re-resolve the handle after evaluating arguments. The owner could have
+    // ended while an argument was being evaluated; the registry is the
+    // authority on whether the definition is still alive.
+    registered = runtime.functions.find(functionID);
+    if (registered == nullptr ||
+        registered->function == nullptr ||
+        registered->function != functionPointer)
+    {
+        throw std::runtime_error(
+            "Function reference target is no longer alive."
+        );
+    }
+
+    Environment* callerEnvironment = runtime.current;
+    Environment* executionEnvironment =
+        registered->owner != nullptr &&
+        registered->owner->isModuleEnvironmentRoot()
+            ? registered->owner
+            : callerEnvironment;
+
+    if (executionEnvironment == nullptr)
+        throw std::runtime_error("Function reference has no execution environment.");
+
+    struct EnvironmentSwitchGuard
+    {
+        Runtime& runtime;
+        Environment* previous;
+
+        EnvironmentSwitchGuard(Runtime& runtime, Environment* environment)
+            : runtime(runtime), previous(runtime.current)
+        {
+            runtime.current = environment;
+        }
+
+        ~EnvironmentSwitchGuard()
+        {
+            runtime.current = previous;
+        }
+    } environmentGuard{runtime, executionEnvironment};
+
+    return invokeNokiFunction(
+        *functionPointer,
+        std::move(arguments),
+        std::move(argumentReferences)
+    );
+}
+
 EvalResult Interpreter::evalFuncCall(const ASTNode& node)
 {
     if (node.children.empty())
@@ -748,6 +1745,209 @@ EvalResult Interpreter::evalFuncCall(const ASTNode& node)
     }
 
     const ASTNode& target = *node.children[0];
+
+    // ref(call) is a special form: inspect the original call AST and
+    // capture its arguments without executing the target function.
+    if (target.getType() == TypeNode::VARIABLE &&
+        target.getString() == "ref")
+    {
+        return createFunctionReference(node);
+    }
+
+    // FunctionRef values are callable from variables, class fields,
+    // vector elements and immediate ref(call) expressions. Prefer an
+    // lvalue where available so the existing RuntimeValue deep-copy
+    // policy does not create an unnecessary wrapper clone.
+    RuntimeValue* callableValue = nullptr;
+    FlowControl callableControl = FlowControl::NONE;
+
+    if (target.getType() == TypeNode::VARIABLE ||
+        target.getType() == TypeNode::INDEX)
+    {
+        callableValue = resolveLValue(target, callableControl);
+    }
+    else if (target.getType() == TypeNode::MEMBER_ACCESS)
+    {
+        // Do not treat every member access as a field: it may be a
+        // normal method call. Check that a Noki field actually exists
+        // before asking resolveLValue() for its storage.
+        NokiClassInstance* receiver = nullptr;
+        const ASTNode* fieldDeclaration = nullptr;
+        const NokiClass* declaringClass = nullptr;
+
+        if (resolveNokiFieldAccess(
+                target,
+                callableControl,
+                receiver,
+                fieldDeclaration,
+                declaringClass
+            ) && fieldDeclaration != nullptr)
+        {
+            callableValue = resolveLValue(target, callableControl);
+        }
+    }
+
+    if (callableControl == FlowControl::EXIT)
+        return {RuntimeValue(nullptr), FlowControl::EXIT};
+
+    if (callableValue != nullptr && callableValue->isObject())
+    {
+        RuntimeObject* callableObject =
+            resolveRuntimeObjectReference(callableValue->getObject());
+        if (auto* functionReference =
+                dynamic_cast<FunctionRef*>(callableObject))
+        {
+            return callFunctionReference(node, *functionReference);
+        }
+    }
+
+    if (target.getType() == TypeNode::FUNCTION_CALL)
+    {
+        // Allows an immediately-created reference to be called, e.g.
+        // ref(add(10))(20), without introducing lambda expressions.
+        EvalResult callableResult = eval(target);
+        if (callableResult.control == FlowControl::EXIT)
+            return callableResult;
+
+        if (callableResult.value.isObject())
+        {
+            RuntimeObject* callableObject = resolveRuntimeObjectReference(
+                callableResult.value.getObject()
+            );
+            if (auto* functionReference =
+                    dynamic_cast<FunctionRef*>(callableObject))
+            {
+                return callFunctionReference(node, *functionReference);
+            }
+        }
+    }
+
+    // iter() and next() are language intrinsics because custom Noki
+    // iterators must invoke Noki methods through the normal dispatcher.
+    if (target.getType() == TypeNode::VARIABLE)
+    {
+        const std::string intrinsicName(target.getString());
+
+        if (intrinsicName == "iter" || intrinsicName == "next")
+        {
+            if (node.children.size() != 2 || node.children[1] == nullptr)
+            {
+                throw std::runtime_error(
+                    intrinsicName + "() expects exactly one argument."
+                );
+            }
+
+            const ASTNode& argumentNode = *node.children[1];
+
+            // Iterator objects are stateful. Looking up an iterator variable
+            // through eval() would deep-clone its RuntimeObject and advance
+            // only the clone. Preserve the identity of an existing iterator
+            // when iter() or next() receives an lvalue.
+            RuntimeValue* argumentLValue = nullptr;
+            FlowControl lvalueControl = FlowControl::NONE;
+
+            if (argumentNode.getType() == TypeNode::VARIABLE ||
+                argumentNode.getType() == TypeNode::MEMBER_ACCESS ||
+                argumentNode.getType() == TypeNode::INDEX)
+            {
+                argumentLValue = resolveLValue(
+                    argumentNode,
+                    lvalueControl
+                );
+            }
+
+            if (lvalueControl == FlowControl::EXIT)
+            {
+                return {
+                    RuntimeValue(nullptr),
+                    FlowControl::EXIT
+                };
+            }
+
+            if (intrinsicName == "next" && argumentLValue != nullptr)
+            {
+                return advanceIterator(*argumentLValue);
+            }
+
+            if (intrinsicName == "iter" &&
+                argumentLValue != nullptr &&
+                argumentLValue->isObject() &&
+                argumentLValue->getObject() != nullptr)
+            {
+                RuntimeObject* targetObject =
+                    resolveRuntimeObjectReference(
+                        argumentLValue->getObject()
+                    );
+
+                if (
+                    dynamic_cast<RuntimeIterator*>(targetObject) != nullptr ||
+                    dynamic_cast<RuntimeNokiIterator*>(targetObject) != nullptr
+                )
+                {
+                    // iter(iterator) returns the same iterator state. The
+                    // reference wrapper avoids cloning the iterator object.
+                    if (dynamic_cast<RuntimeObjectReference*>(
+                            argumentLValue->getObject()) != nullptr)
+                    {
+                        return {
+                            *argumentLValue,
+                            FlowControl::NONE
+                        };
+                    }
+
+                    auto reference =
+                        runtime.objects.createObject<RuntimeObjectReference>(
+                            runtime.getObjectReferenceTypeID(),
+                            targetObject->getInstanceID()
+                        );
+
+                    return {
+                        RuntimeValue::fromObject(std::move(reference)),
+                        FlowControl::NONE
+                    };
+                }
+
+                // Iterating an existing Noki instance must invoke __iter__
+                // on that instance, not on the deep copy produced by eval().
+                // The normal RuntimeValue copy policy remains unchanged.
+                if (dynamic_cast<NokiClassInstance*>(targetObject) != nullptr)
+                {
+                    if (dynamic_cast<RuntimeObjectReference*>(
+                            argumentLValue->getObject()) != nullptr)
+                    {
+                        return createIterator(*argumentLValue);
+                    }
+
+                    auto reference =
+                        runtime.objects.createObject<RuntimeObjectReference>(
+                            runtime.getObjectReferenceTypeID(),
+                            targetObject->getInstanceID()
+                        );
+
+                    return createIterator(
+                        RuntimeValue::fromObject(std::move(reference))
+                    );
+                }
+            }
+
+            EvalResult argument = eval(argumentNode);
+
+            if (argument.control == FlowControl::EXIT)
+                return argument;
+
+            if (argument.control != FlowControl::NONE)
+            {
+                throw std::runtime_error(
+                    "Invalid control flow in " + intrinsicName + "() argument."
+                );
+            }
+
+            if (intrinsicName == "iter")
+                return createIterator(std::move(argument.value));
+
+            return advanceIterator(argument.value);
+        }
+    }
 
     /*
      * Função normal/mutável do Noki
@@ -955,38 +2155,44 @@ EvalResult Interpreter::evalFuncCall(const ASTNode& node)
             const NokiClass& classDefinition =
                 getCanonicalNokiClass(*activeInstance);
 
-            // init utiliza a resolução de sobrecargas.
+            // init utiliza a resolução de sobrecargas e é resolvido
+            // na classe em execução (um construtor não é virtual).
             if (name == "init")
             {
+                const NokiClass* executingClass =
+                    findExecutingNokiClass();
+
                 return evalNokiMethodCall(
                     node,
-                    classDefinition.getDeclaration(),
+                    executingClass != nullptr
+                        ? *executingClass
+                        : classDefinition,
                     "init",
                     *activeInstance,
                     false
                 );
             }
 
-            const ASTNode* method =
-                findNokiClassMethod(
-                    classDefinition.getDeclaration(),
-                    name
+            // Os métodos são procurados a partir da classe real da
+            // instância, com todas as sobrecargas da cadeia.
+            // A recolha de candidatos é feita uma única vez: serve
+            // de verificação de existência e de entrada da resolução.
+            auto nokiMethodCandidates =
+                collectNokiMethodCandidates(
+                    classDefinition,
+                    name,
+                    false
                 );
 
-            if (method != nullptr)
+            if (!nokiMethodCandidates.empty())
             {
-                if (!canAccessNokiMember(*method, *activeInstance))
-                {
-                    throw std::runtime_error(
-                        "Access denied to method '" + name + "'."
-                    );
-                }
-
-                return evalNokiMethodCall(
+                return resolveAndCallNokiMethod(
+                    std::move(nokiMethodCandidates),
                     node,
-                    classDefinition.getDeclaration(),
                     name,
+                    classDefinition,
                     *activeInstance,
+                    false,
                     false
                 );
             }
@@ -1097,210 +2303,11 @@ EvalResult Interpreter::evalFuncCall(const ASTNode& node)
                 }
             }
 
-            /*
-            * Validar os tipos dos parâmetros.
-            */
-            for (size_t i = 0;
-                i < parameters.size();
-                ++i)
-            {
-                ASTNode::TypeNode expectedType =
-                    parameters[i].getType();
-
-                bool valid = false;
-
-                RuntimeValue* value = nullptr;
-
-                if (
-                    parameters[i].getMode() ==
-                    FunctionParameterMode::MUT
-                )
-                {
-                    value = argumentReferences[i];
-                }
-                else
-                {
-                    value = &argumentValues[i];
-                }
-
-                switch (expectedType)
-                {
-                    case TypeNode::ANYVALUE:
-                        valid = true;
-                        break;
-
-                    case TypeNode::INT:
-                        valid = value->is<int64_t>();
-                        break;
-
-                    case TypeNode::FLOAT:
-                        valid = value->is<double>();
-                        break;
-
-                    case TypeNode::BOOL:
-                        valid = value->is<bool>();
-                        break;
-
-                    case TypeNode::STRING:
-                        valid = value->is<std::string>();
-                        break;
-
-                    case TypeNode::VECTOR:
-                        valid = value->isVector();
-                        break;
-
-                    default:
-                        valid = false;
-                        break;
-                }
-
-                if (!valid)
-                {
-                    std::string expectedTypeName;
-
-                    switch (expectedType)
-                    {
-                        case TypeNode::ANYVALUE:
-                            expectedTypeName = "any";
-                            break;
-
-                        case TypeNode::INT:
-                            expectedTypeName = "int";
-                            break;
-
-                        case TypeNode::FLOAT:
-                            expectedTypeName = "float";
-                            break;
-
-                        case TypeNode::BOOL:
-                            expectedTypeName = "bool";
-                            break;
-
-                        case TypeNode::STRING:
-                            expectedTypeName = "string";
-                            break;
-
-                        case TypeNode::VECTOR:
-                            expectedTypeName = "vector";
-                            break;
-
-                        default:
-                            expectedTypeName = "unknown";
-                            break;
-                    }
-
-                    throw std::runtime_error(
-                        "Noki function '" +
-                        name +
-                        "' parameter '" +
-                        parameters[i].getName() +
-                        "' expected type " +
-                        expectedTypeName +
-                        "."
-                    );
-                }
-            }
-
-            /*
-            * Criar o environment da chamada.
-            */
-            runtime.pushEnvironment();
-
-            // Uma função global não herda o receiver do chamador.
-            runtime.current->setExecutionReceiver(nullptr);
-
-            /*
-            * Fazer o binding dos parâmetros.
-            */
-            for (size_t i = 0;
-                i < parameters.size();
-                ++i)
-            {
-                const FunctionParameter& parameter =
-                    parameters[i];
-
-                if (
-                    parameter.getMode() ==
-                    FunctionParameterMode::MUT
-                )
-                {
-                    runtime.current->createReference(
-                        parameter.getName(),
-                        argumentReferences[i]
-                    );
-                }
-                else if (
-                    parameter.getMode() ==
-                    FunctionParameterMode::CONST
-                )
-                {
-                    runtime.current->createConst(
-                        parameter.getName(),
-                        std::move(argumentValues[i])
-                    );
-                }
-                else
-                {
-                    runtime.current->createVar(
-                        parameter.getName(),
-                        std::move(argumentValues[i])
-                    );
-                }
-            }
-
-            /*
-            * Executar o body da função.
-            *
-            * evalBlock() cria o seu próprio scope,
-            * mantendo o environment da função como parent.
-            */
-            EvalResult result =
-                eval(nokiFunction->getBody());
-
-            runtime.popEnvironment();
-
-            /*
-            * EXIT propaga-se depois de remover o environment
-            * desta chamada.
-            */
-            if (result.control == FlowControl::EXIT)
-            {
-                return result;
-            }
-
-            /*
-            * RETURN pertence à função e é consumido aqui.
-            */
-            if (result.control == FlowControl::RETURN)
-            {
-                return {
-                    std::move(result.value),
-                    FlowControl::NONE
-                };
-            }
-
-            /*
-            * BREAK/CONTINUE não podem escapar de uma função.
-            * Devem ter sido consumidos por um while.
-            */
-            if (
-                result.control == FlowControl::BREAK ||
-                result.control == FlowControl::CONTINUE
-            )
-            {
-                throw std::runtime_error(
-                    "Invalid break or continue outside "
-                    "of a while loop."
-                );
-            }
-
-            /*
-            * Função terminou sem return explícito.
-            */
-            return {
-                RuntimeValue(nullptr),
-                FlowControl::NONE
-            };
+            return invokeNokiFunction(
+                *nokiFunction,
+                std::move(argumentValues),
+                std::move(argumentReferences)
+            );
         }
     }
 
@@ -1335,6 +2342,70 @@ EvalResult Interpreter::evalFuncCall(const ASTNode& node)
         const std::string functionName(
             memberNode.getString()
         );
+
+        /*
+        * 'super.metodo(...)' invoca a implementação de um método
+        * normal (nunca init) na classe base da classe que declara
+        * o método em execução. Não participa na resolução virtual:
+        * o ponto de partida é sempre a base da classe declarante,
+        * nunca a classe real da instância, para evitar recursão
+        * numa cadeia de herança com três ou mais níveis.
+        */
+        if (
+            objectNode.getType() == TypeNode::VARIABLE &&
+            objectNode.getString() == "super"
+        )
+        {
+            if (functionName == "init")
+            {
+                throw std::runtime_error(
+                    "'super.init(...)' is not allowed; use "
+                    "': default(...)' in the init header instead."
+                );
+            }
+
+            if (runtime.current == nullptr)
+            {
+                throw std::runtime_error(
+                    "'super' used outside a Noki method."
+                );
+            }
+
+            auto* superInstance =
+                dynamic_cast<NokiClassInstance*>(
+                    runtime.current->getExecutionReceiver()
+                );
+
+            const NokiClass* executingClass =
+                findExecutingNokiClass();
+
+            if (superInstance == nullptr || executingClass == nullptr)
+            {
+                throw std::runtime_error(
+                    "'super' used outside a Noki method."
+                );
+            }
+
+            const NokiClass* baseClass =
+                executingClass->getBaseDefinition();
+
+            if (baseClass == nullptr)
+            {
+                throw std::runtime_error(
+                    "Noki class '" +
+                    executingClass->getClassName() +
+                    "' has no base class."
+                );
+            }
+
+            return evalNokiMethodCall(
+                node,
+                *baseClass,
+                functionName,
+                *superInstance,
+                false
+            );
+        }
 
         /*
         * Primeiro verificamos se o receiver é uma Library Noki.
@@ -1534,281 +2605,31 @@ EvalResult Interpreter::evalFuncCall(const ASTNode& node)
                             }
                         }
 
-                        /*
-                        * Validar os tipos dos parâmetros.
-                        */
-                        for (size_t i = 0;
-                            i < parameters.size();
-                            ++i)
-                        {
-                            ASTNode::TypeNode expectedType =
-                                parameters[i].getType();
-
-                            bool valid = false;
-
-                            RuntimeValue* value = nullptr;
-
-                            if (
-                                parameters[i].getMode() ==
-                                FunctionParameterMode::MUT
-                            )
-                            {
-                                value =
-                                    argumentReferences[i];
-                            }
-                            else
-                            {
-                                value =
-                                    &argumentValues[i];
-                            }
-
-                            switch (expectedType)
-                            {
-                                case TypeNode::ANYVALUE:
-                                    valid = true;
-                                    break;
-
-                                case TypeNode::INT:
-                                    valid =
-                                        value->is<int64_t>();
-                                    break;
-
-                                case TypeNode::FLOAT:
-                                    valid =
-                                        value->is<double>();
-                                    break;
-
-                                case TypeNode::BOOL:
-                                    valid =
-                                        value->is<bool>();
-                                    break;
-
-                                case TypeNode::STRING:
-                                    valid =
-                                        value->is<std::string>();
-                                    break;
-
-                                case TypeNode::VECTOR:
-                                    valid =
-                                        value->isVector();
-                                    break;
-
-                                default:
-                                    valid = false;
-                                    break;
-                            }
-
-                            if (!valid)
-                            {
-                                std::string expectedTypeName;
-
-                                switch (expectedType)
-                                {
-                                    case TypeNode::ANYVALUE:
-                                        expectedTypeName = "any";
-                                        break;
-
-                                    case TypeNode::INT:
-                                        expectedTypeName = "int";
-                                        break;
-
-                                    case TypeNode::FLOAT:
-                                        expectedTypeName = "float";
-                                        break;
-
-                                    case TypeNode::BOOL:
-                                        expectedTypeName = "bool";
-                                        break;
-
-                                    case TypeNode::STRING:
-                                        expectedTypeName = "string";
-                                        break;
-
-                                    case TypeNode::VECTOR:
-                                        expectedTypeName = "vector";
-                                        break;
-
-                                    default:
-                                        expectedTypeName = "unknown";
-                                        break;
-                                }
-
-                                throw std::runtime_error(
-                                    "Noki function '" +
-                                    functionName +
-                                    "' parameter '" +
-                                    parameters[i].getName() +
-                                    "' expected type " +
-                                    expectedTypeName +
-                                    "."
-                                );
-                            }
-                        }
-
-                        /*
-                        * Guard para trocar temporariamente para o
-                        * environment da library.
-                        */
-                        struct EnvironmentSwitchGuard
+                        struct ModuleEnvironmentSwitchGuard
                         {
                             Runtime& runtime;
                             Environment* previous;
 
-                            EnvironmentSwitchGuard(
+                            ModuleEnvironmentSwitchGuard(
                                 Runtime& runtime,
                                 Environment* environment
                             )
-                                : runtime(runtime),
-                                previous(runtime.current)
+                                : runtime(runtime), previous(runtime.current)
                             {
-                                runtime.current =
-                                    environment;
+                                runtime.current = environment;
                             }
 
-                            ~EnvironmentSwitchGuard()
+                            ~ModuleEnvironmentSwitchGuard()
                             {
-                                runtime.current =
-                                    previous;
+                                runtime.current = previous;
                             }
-                        };
+                        } moduleEnvironmentGuard(runtime, moduleEnvironment);
 
-                        /*
-                        * Guard para criar e remover o environment
-                        * da chamada da função.
-                        */
-                        struct EnvironmentPushGuard
-                        {
-                            Runtime& runtime;
-
-                            explicit EnvironmentPushGuard(
-                                Runtime& runtime
-                            )
-                                : runtime(runtime)
-                            {
-                                runtime.pushEnvironment();
-                            }
-
-                            ~EnvironmentPushGuard()
-                            {
-                                runtime.popEnvironment();
-                            }
-                        };
-
-                        /*
-                        * O environment do módulo passa a ser o
-                        * environment atual.
-                        */
-                        EnvironmentSwitchGuard moduleGuard(
-                            runtime,
-                            moduleEnvironment
+                        return invokeNokiFunction(
+                            *nokiFunction,
+                            std::move(argumentValues),
+                            std::move(argumentReferences)
                         );
-
-                        /*
-                        * Criar o environment da chamada.
-                        *
-                        * O parent será o Environment do módulo.
-                        */
-                        EnvironmentPushGuard functionGuard(
-                            runtime
-                        );
-
-                        // Uma função de módulo não herda o receiver de uma instância.
-                        runtime.current->setExecutionReceiver(nullptr);
-
-                        /*
-                        * Fazer o binding dos parâmetros.
-                        */
-                        for (size_t i = 0;
-                            i < parameters.size();
-                            ++i)
-                        {
-                            const FunctionParameter& parameter =
-                                parameters[i];
-
-                            if (
-                                parameter.getMode() ==
-                                FunctionParameterMode::MUT
-                            )
-                            {
-                                runtime.current->createReference(
-                                    parameter.getName(),
-                                    argumentReferences[i]
-                                );
-                            }
-                            else if (
-                                parameter.getMode() ==
-                                FunctionParameterMode::CONST
-                            )
-                            {
-                                runtime.current->createConst(
-                                    parameter.getName(),
-                                    std::move(
-                                        argumentValues[i]
-                                    )
-                                );
-                            }
-                            else
-                            {
-                                runtime.current->createVar(
-                                    parameter.getName(),
-                                    std::move(
-                                        argumentValues[i]
-                                    )
-                                );
-                            }
-                        }
-
-                        /*
-                        * Executar o body da função.
-                        */
-                        EvalResult result =
-                            eval(
-                                nokiFunction->getBody()
-                            );
-
-                        if (result.control == FlowControl::EXIT)
-                        {
-                            return result;
-                        }
-
-                        /*
-                        * RETURN pertence à função e é consumido aqui.
-                        */
-                        if (
-                            result.control ==
-                            FlowControl::RETURN
-                        )
-                        {
-                            return {
-                                std::move(result.value),
-                                FlowControl::NONE
-                            };
-                        }
-
-                        /*
-                        * BREAK/CONTINUE não podem escapar
-                        * de uma função.
-                        */
-                        if (
-                            result.control ==
-                                FlowControl::BREAK ||
-                            result.control ==
-                                FlowControl::CONTINUE
-                        )
-                        {
-                            throw std::runtime_error(
-                                "Invalid break or continue outside "
-                                "of a while loop."
-                            );
-                        }
-
-                        /*
-                        * Função terminou sem return explícito.
-                        */
-                        return {
-                            RuntimeValue(nullptr),
-                            FlowControl::NONE
-                        };
                     }
                 }
             }
@@ -1844,7 +2665,12 @@ EvalResult Interpreter::evalFuncCall(const ASTNode& node)
 
         if (
             receiver == nullptr &&
-            objectNode.getType() == TypeNode::MEMBER_ACCESS
+            (
+                objectNode.getType() == TypeNode::MEMBER_ACCESS ||
+                objectNode.getType() == TypeNode::FUNCTION_CALL ||
+                objectNode.getType() == TypeNode::INDEX ||
+                objectNode.getType() == TypeNode::THIS
+            )
         )
         {
             EvalResult receiverResult = eval(objectNode);
@@ -1878,6 +2704,9 @@ EvalResult Interpreter::evalFuncCall(const ASTNode& node)
             {
                 RuntimeObject* object =
                     receiver->getObject();
+
+                if (object != nullptr)
+                    object = resolveRuntimeObjectReference(object);
 
                 if (object == nullptr)
                 {
@@ -1948,20 +2777,26 @@ EvalResult Interpreter::evalFuncCall(const ASTNode& node)
                     {
                         return evalNokiMethodCall(
                             node,
-                            classDefinition.getDeclaration(),
+                            classDefinition,
                             "init",
                             *instance,
                             false
                         );
                     }
 
-                    const ASTNode* method =
-                        findNokiClassMethod(
-                            classDefinition.getDeclaration(),
-                            functionName
+                    // Os métodos são procurados a partir da classe real
+                    // da instância, com todas as sobrecargas da cadeia.
+                    // A recolha de candidatos é feita uma única vez:
+                    // serve de verificação de existência e de entrada
+                    // da resolução.
+                    auto nokiMethodCandidates =
+                        collectNokiMethodCandidates(
+                            classDefinition,
+                            functionName,
+                            false
                         );
 
-                    if (method == nullptr)
+                    if (nokiMethodCandidates.empty())
                     {
                         throw std::runtime_error(
                             "Method '" + functionName +
@@ -1970,22 +2805,13 @@ EvalResult Interpreter::evalFuncCall(const ASTNode& node)
                         );
                     }
 
-                    if (!canAccessNokiMember(*method, *instance))
-                    {
-                        throw std::runtime_error(
-                            "Access denied to method '" +
-                            functionName +
-                            "' in Noki class '" +
-                            classDefinition.getClassName() +
-                            "'."
-                        );
-                    }
-
-                    return evalNokiMethodCall(
+                    return resolveAndCallNokiMethod(
+                        std::move(nokiMethodCandidates),
                         node,
-                        classDefinition.getDeclaration(),
                         functionName,
+                        classDefinition,
                         *instance,
+                        false,
                         false
                     );
                 }
@@ -2822,6 +3648,14 @@ EvalResult Interpreter::evalBlock(const ASTNode& node)
 {
     runtime.pushEnvironment();
 
+    struct EnvironmentGuard
+    {
+        ~EnvironmentGuard()
+        {
+            runtime.popEnvironment();
+        }
+    } environmentGuard;
+
     EvalResult result{
         RuntimeValue(nullptr),
         FlowControl::NONE
@@ -2832,13 +3666,8 @@ EvalResult Interpreter::evalBlock(const ASTNode& node)
         result = eval(*child);
 
         if (result.control != FlowControl::NONE)
-        {
-            runtime.popEnvironment();
             return result;
-        }
     }
-
-    runtime.popEnvironment();
 
     return result;
 }
@@ -2952,6 +3781,485 @@ EvalResult Interpreter::evalWhile(const ASTNode& node)
 
     return {
         std::move(result.value),
+        FlowControl::NONE
+    };
+}
+
+EvalResult Interpreter::callIteratorMethod(
+    NokiClassInstance& instance,
+    const std::string& methodName
+)
+{
+    const NokiClass& classDefinition =
+        getCanonicalNokiClass(instance);
+
+    auto candidates = collectNokiMethodCandidates(
+        classDefinition,
+        methodName,
+        false
+    );
+
+    if (candidates.empty())
+    {
+        throw std::runtime_error(
+            "Noki iterator class '" + classDefinition.getClassName() +
+            "' must implement public method " + methodName + "()."
+        );
+    }
+
+    auto callNode = ASTNode::ast_newFunctionCall(
+        ASTNode::ast_newVar(methodName)
+    );
+
+    return resolveAndCallNokiMethod(
+        std::move(candidates),
+        *callNode,
+        methodName,
+        classDefinition,
+        instance,
+        false,
+        false
+    );
+}
+
+EvalResult Interpreter::createIterator(RuntimeValue iterable)
+{
+    if (iterable.isVector())
+    {
+        auto values = std::move(
+            iterable.get<std::unique_ptr<RuntimeValue_Vector>>()
+        );
+
+        if (values == nullptr)
+        {
+            throw std::runtime_error(
+                "Cannot iterate over a null vector."
+            );
+        }
+
+        auto iterator =
+            runtime.objects.createObject<RuntimeVectorIterator>(
+                runtime.getIteratorTypeID(),
+                std::move(values)
+            );
+
+        return {
+            RuntimeValue::fromObject(std::move(iterator)),
+            FlowControl::NONE
+        };
+    }
+
+    if (!iterable.isObject() || iterable.getObject() == nullptr)
+    {
+        throw std::runtime_error(
+            "The expression after 'in' must be an iterable object or vector."
+        );
+    }
+
+    RuntimeObject* iterableObject =
+        resolveRuntimeObjectReference(iterable.getObject());
+
+    // Calling iter() on an iterator returns that iterator. Its value
+    // semantics still apply: evaluating a variable may have cloned it.
+    if (
+        dynamic_cast<RuntimeIterator*>(iterableObject) != nullptr ||
+        dynamic_cast<RuntimeNokiIterator*>(iterableObject) != nullptr
+    )
+    {
+        return {
+            std::move(iterable),
+            FlowControl::NONE
+        };
+    }
+
+    if (auto* range = dynamic_cast<RuntimeRange*>(iterableObject))
+    {
+        auto iterator =
+            runtime.objects.createObject<RuntimeRangeIterator>(
+                runtime.getIteratorTypeID(),
+                range->getStart(),
+                range->getStep(),
+                range->getCount()
+            );
+
+        return {
+            RuntimeValue::fromObject(std::move(iterator)),
+            FlowControl::NONE
+        };
+    }
+
+    auto* instance =
+        dynamic_cast<NokiClassInstance*>(iterableObject);
+
+    if (instance == nullptr)
+    {
+        throw std::runtime_error(
+            "Object is not iterable: expected a vector, Range or Noki class instance."
+        );
+    }
+
+    // Invoke __iter__ through the existing Noki method resolver.
+    EvalResult iterResult =
+        callIteratorMethod(*instance, "__iter__");
+
+    if (iterResult.control == FlowControl::EXIT)
+        return iterResult;
+
+    if (iterResult.control != FlowControl::NONE)
+    {
+        throw std::runtime_error(
+            "Invalid control flow returned by __iter__()."
+        );
+    }
+
+    RuntimeValue iteratorValue = std::move(iterResult.value);
+
+    if (!iteratorValue.isObject() || iteratorValue.getObject() == nullptr)
+    {
+        throw std::runtime_error(
+            "__iter__() must return a Noki object implementing __next__()."
+        );
+    }
+
+    RuntimeObject* iteratorObject =
+        resolveRuntimeObjectReference(iteratorValue.getObject());
+
+    // __iter__ may return a native iterator too, for example
+    // `return iter(range(0, limit))`. Native iterators already implement
+    // the runtime protocol; Noki class instances implement __next__().
+    const bool nativeIterator =
+        dynamic_cast<RuntimeIterator*>(iteratorObject) != nullptr ||
+        dynamic_cast<RuntimeNokiIterator*>(iteratorObject) != nullptr;
+
+    if (!nativeIterator)
+    {
+        auto* iteratorInstance =
+            dynamic_cast<NokiClassInstance*>(iteratorObject);
+
+        if (iteratorInstance == nullptr)
+        {
+            throw std::runtime_error(
+                "__iter__() must return an iterator or a Noki class instance."
+            );
+        }
+
+        const NokiClass& iteratorClass =
+            getCanonicalNokiClass(*iteratorInstance);
+
+        if (
+            collectNokiMethodCandidates(
+                iteratorClass,
+                "__next__",
+                false
+            ).empty()
+        )
+        {
+            throw std::runtime_error(
+                "Object returned by __iter__() does not implement __next__()."
+            );
+        }
+    }
+
+    const bool iteratorIsOwner =
+        !nativeIterator && iteratorObject == iterableObject;
+
+    // Keep the evaluated iterable alive when __iter__ returns `this`.
+    auto iterator =
+        runtime.objects.createObject<RuntimeNokiIterator>(
+            runtime.getIteratorTypeID(),
+            std::move(iterable),
+            std::move(iteratorValue),
+            iteratorIsOwner
+        );
+
+    return {
+        RuntimeValue::fromObject(std::move(iterator)),
+        FlowControl::NONE
+    };
+}
+
+EvalResult Interpreter::advanceIterator(RuntimeValue& iteratorValue)
+{
+    if (!iteratorValue.isObject() || iteratorValue.getObject() == nullptr)
+    {
+        throw std::runtime_error(
+            "next() expects an iterator returned by iter()."
+        );
+    }
+
+    RuntimeObject* iteratorObject =
+        resolveRuntimeObjectReference(iteratorValue.getObject());
+
+    if (auto* nativeIterator =
+        dynamic_cast<RuntimeIterator*>(iteratorObject))
+    {
+        return {
+            nativeIterator->next(),
+            FlowControl::NONE
+        };
+    }
+
+    auto* nokiIterator =
+        dynamic_cast<RuntimeNokiIterator*>(iteratorObject);
+
+    if (nokiIterator == nullptr)
+    {
+        throw std::runtime_error(
+            "next() expects an iterator returned by iter()."
+        );
+    }
+
+    if (nokiIterator->isFinished())
+    {
+        return {
+            RuntimeValue(nullptr),
+            FlowControl::NONE
+        };
+    }
+
+    RuntimeValue& targetValue =
+        nokiIterator->getIteratorValue();
+
+    if (!targetValue.isObject() || targetValue.getObject() == nullptr)
+    {
+        throw std::runtime_error(
+            "Noki iterator target is no longer valid."
+        );
+    }
+
+    RuntimeObject* targetObject =
+        resolveRuntimeObjectReference(targetValue.getObject());
+
+    EvalResult nextResult{
+        RuntimeValue(nullptr),
+        FlowControl::NONE
+    };
+
+    if (auto* nativeTarget =
+        dynamic_cast<RuntimeIterator*>(targetObject))
+    {
+        nextResult.value = nativeTarget->next();
+    }
+    else if (
+        dynamic_cast<RuntimeNokiIterator*>(targetObject) != nullptr
+    )
+    {
+        nextResult = advanceIterator(targetValue);
+    }
+    else if (auto* targetInstance =
+        dynamic_cast<NokiClassInstance*>(targetObject))
+    {
+        nextResult =
+            callIteratorMethod(*targetInstance, "__next__");
+    }
+    else
+    {
+        throw std::runtime_error(
+            "Noki iterator target does not implement the iterator protocol."
+        );
+    }
+
+    if (
+        nextResult.control == FlowControl::NONE &&
+        nextResult.value.is<void*>() &&
+        nextResult.value.get<void*>() == nullptr
+    )
+    {
+        nokiIterator->markFinished();
+    }
+
+    return nextResult;
+}
+
+EvalResult Interpreter::evalFor(const ASTNode& node)
+{
+    if (
+        node.children.size() != 3 ||
+        node.children[0] == nullptr ||
+        node.children[1] == nullptr ||
+        node.children[2] == nullptr ||
+        node.children[0]->getType() != TypeNode::VARIABLE ||
+        node.children[2]->getType() != TypeNode::BLOCK
+    )
+    {
+        throw std::runtime_error(
+            "Syntax error: Invalid for-loop syntax tree."
+        );
+    }
+
+    // Evaluate the iterable exactly once. Existing iterators are the
+    // exception to value-copy semantics: a for-loop over an iterator must
+    // continue its current state, not iterate a deep clone of that state.
+    RuntimeValue iterableValue;
+    bool preservedIteratorIdentity = false;
+
+    const ASTNode& iterableNode = *node.children[1];
+
+    if (
+        iterableNode.getType() == TypeNode::VARIABLE ||
+        iterableNode.getType() == TypeNode::MEMBER_ACCESS ||
+        iterableNode.getType() == TypeNode::INDEX
+    )
+    {
+        FlowControl lvalueControl = FlowControl::NONE;
+        RuntimeValue* iterableLValue =
+            resolveLValue(iterableNode, lvalueControl);
+
+        if (lvalueControl == FlowControl::EXIT)
+        {
+            return {
+                RuntimeValue(nullptr),
+                FlowControl::EXIT
+            };
+        }
+
+        if (
+            iterableLValue != nullptr &&
+            iterableLValue->isObject() &&
+            iterableLValue->getObject() != nullptr
+        )
+        {
+            RuntimeObject* targetObject =
+                resolveRuntimeObjectReference(
+                    iterableLValue->getObject()
+                );
+
+            const bool isIterator =
+                dynamic_cast<RuntimeIterator*>(targetObject) != nullptr ||
+                dynamic_cast<RuntimeNokiIterator*>(targetObject) != nullptr;
+            const bool isNokiInstance =
+                dynamic_cast<NokiClassInstance*>(targetObject) != nullptr;
+
+            if (isIterator || isNokiInstance)
+            {
+                if (dynamic_cast<RuntimeObjectReference*>(
+                        iterableLValue->getObject()) != nullptr)
+                {
+                    iterableValue = *iterableLValue;
+                }
+                else
+                {
+                    auto reference =
+                        runtime.objects.createObject<RuntimeObjectReference>(
+                            runtime.getObjectReferenceTypeID(),
+                            targetObject->getInstanceID()
+                        );
+
+                    iterableValue = RuntimeValue::fromObject(
+                        std::move(reference)
+                    );
+                }
+
+                // Iterators and user-defined iterable objects are stateful:
+                // preserve their existing identity rather than iterating a
+                // deep clone. Vectors and immutable Range keep value semantics.
+                preservedIteratorIdentity = true;
+            }
+        }
+    }
+
+    if (!preservedIteratorIdentity)
+    {
+        EvalResult iterableResult = eval(iterableNode);
+
+        if (iterableResult.control == FlowControl::EXIT)
+            return iterableResult;
+
+        if (iterableResult.control != FlowControl::NONE)
+        {
+            throw std::runtime_error(
+                "Loop error: Invalid control flow in for-loop iterable."
+            );
+        }
+
+        iterableValue = std::move(iterableResult.value);
+    }
+
+    EvalResult iteratorResult =
+        createIterator(std::move(iterableValue));
+
+    if (iteratorResult.control == FlowControl::EXIT)
+        return iteratorResult;
+
+    RuntimeValue iterator = std::move(iteratorResult.value);
+
+    const std::string variableName(
+        node.children[0]->getString()
+    );
+
+    // The loop variable has its own scope and is overwritten before
+    // each body execution, regardless of assignments made in the body.
+    runtime.pushEnvironment();
+
+    struct EnvironmentGuard
+    {
+        ~EnvironmentGuard()
+        {
+            runtime.popEnvironment();
+        }
+    } environmentGuard;
+
+    runtime.current->createVar(
+        variableName,
+        RuntimeValue(nullptr)
+    );
+
+    while (true)
+    {
+        EvalResult nextResult = advanceIterator(iterator);
+
+        if (nextResult.control == FlowControl::EXIT)
+            return nextResult;
+
+        if (nextResult.control != FlowControl::NONE)
+        {
+            throw std::runtime_error(
+                "Invalid control flow returned by iterator."
+            );
+        }
+
+        RuntimeValue value = std::move(nextResult.value);
+
+        // null is the agreed public end-of-iteration marker.
+        if (value.is<void*>() && value.get<void*>() == nullptr)
+            break;
+
+        runtime.current->assignVar(
+            variableName,
+            std::move(value)
+        );
+
+        EvalResult bodyResult = eval(*node.children[2]);
+
+        if (bodyResult.control == FlowControl::BREAK)
+        {
+            return {
+                RuntimeValue(nullptr),
+                FlowControl::NONE
+            };
+        }
+
+        if (bodyResult.control == FlowControl::CONTINUE)
+            continue;
+
+        if (
+            bodyResult.control == FlowControl::RETURN ||
+            bodyResult.control == FlowControl::EXIT
+        )
+        {
+            return bodyResult;
+        }
+
+        if (bodyResult.control != FlowControl::NONE)
+        {
+            throw std::runtime_error(
+                "Invalid control flow inside for-loop body."
+            );
+        }
+    }
+
+    return {
+        RuntimeValue(nullptr),
         FlowControl::NONE
     };
 }
@@ -3294,7 +4602,7 @@ EvalResult Interpreter::evalIndex(const ASTNode& node)
     RuntimeValue object = std::move(objectResult.value);
     RuntimeValue index = std::move(indexResult.value);
 
-    if (!object.isVector())
+    if (!index.is<int64_t>())
     {
         return {
             RuntimeValue(nullptr),
@@ -3302,7 +4610,31 @@ EvalResult Interpreter::evalIndex(const ASTNode& node)
         };
     }
 
-    if (!index.is<int64_t>())
+    if (object.isObject())
+    {
+        auto* range =
+            dynamic_cast<RuntimeRange*>(object.getObject());
+
+        if (range != nullptr)
+        {
+            try
+            {
+                return {
+                    RuntimeValue(range->at(index.get<int64_t>())),
+                    FlowControl::NONE
+                };
+            }
+            catch (const std::out_of_range&)
+            {
+                return {
+                    RuntimeValue(nullptr),
+                    FlowControl::NONE
+                };
+            }
+        }
+    }
+
+    if (!object.isVector())
     {
         return {
             RuntimeValue(nullptr),
@@ -3385,6 +4717,14 @@ EvalResult Interpreter::evalFuncDecl(const ASTNode& node)
 
     std::string name(nameNode.getString());
 
+    if (name == "iter" || name == "next" || name == "ref")
+    {
+        throw std::runtime_error(
+            "Cannot declare Noki function '" + name +
+            "': this name is reserved for a language intrinsic."
+        );
+    }
+
     if (runtime.current->existLocalNokiFunction(name))
     {
         throw std::runtime_error(
@@ -3443,7 +4783,7 @@ static const ASTNode* findNokiFieldDeclaration(
             member == nullptr ||
             member->getType() !=
                 TypeNode::CLASS_FIELD_DECLARATION ||
-            member->children.size() != 2 ||
+            member->children.size() < 2 ||
             member->children[0] == nullptr ||
             member->children[0]->getType() !=
                 TypeNode::VARIABLE
@@ -3490,16 +4830,48 @@ static const NokiClass& getCanonicalClass(
 }
 
 static const ASTNode* findNokiFieldDeclaration(
+    const NokiClass& startClass,
+    const std::string& fieldName,
+    const NokiClass*& declaringClass
+)
+{
+    declaringClass = nullptr;
+
+    for (
+        const NokiClass* candidate = &startClass;
+        candidate != nullptr;
+        candidate = candidate->getBaseDefinition()
+    )
+    {
+        const ASTNode* field =
+            findNokiFieldDeclaration(
+                candidate->getDeclaration(),
+                fieldName
+            );
+
+        if (field != nullptr)
+        {
+            declaringClass = candidate;
+            return field;
+        }
+    }
+
+    return nullptr;
+}
+
+static const ASTNode* findNokiFieldDeclaration(
     const NokiClassInstance& instance,
-    const std::string& fieldName
+    const std::string& fieldName,
+    const NokiClass*& declaringClass
 )
 {
     const NokiClass& classDefinition =
         getCanonicalClass(instance);
 
     return findNokiFieldDeclaration(
-        classDefinition.getDeclaration(),
-        fieldName
+        classDefinition,
+        fieldName,
+        declaringClass
     );
 }
 
@@ -3527,6 +4899,12 @@ static RuntimeValue defaultNokiFieldValue(
             std::make_unique<RuntimeValue_Vector>()
         );
 
+    case TypeNode::CLASSTYPE:
+    case TypeNode::FUNCTION_TYPE:
+        // Referências a instâncias e funções começam a null até
+        // o inicializador atribuir um valor.
+        return RuntimeValue(nullptr);
+
     default:
         throw std::runtime_error(
             "Unsupported Noki class field type."
@@ -3534,8 +4912,60 @@ static RuntimeValue defaultNokiFieldValue(
     }
 }
 
+static const NokiClass& resolveNokiClassType(
+    const std::string& className,
+    const NokiClass& declaringClass
+)
+{
+    Environment* moduleEnvironment =
+        declaringClass.getModuleEnvironment();
+
+    if (moduleEnvironment == nullptr)
+    {
+        throw std::runtime_error(
+            "Noki class '" + declaringClass.getClassName() +
+            "' has no module environment."
+        );
+    }
+
+    RuntimeValue* value =
+        moduleEnvironment->findLocalVar(className);
+
+    if (value == nullptr)
+    {
+        throw std::runtime_error(
+            "Class type '" + className + "' is not defined."
+        );
+    }
+
+    if (!value->isObject())
+    {
+        throw std::runtime_error(
+            "'" + className + "' is not a Noki class."
+        );
+    }
+
+    const auto* classType =
+        dynamic_cast<const NokiClass*>(value->getObject());
+
+    if (
+        classType == nullptr ||
+        classType->getCanonicalDefinitionID() ==
+            NokiClass::INVALID_CANONICAL_ID
+    )
+    {
+        throw std::runtime_error(
+            "'" + className + "' is not a Noki class."
+        );
+    }
+
+    return *classType;
+}
+
 static bool nokiFieldTypeMatches(
     TypeNode fieldType,
+    const std::string& classTypeName,
+    const NokiClass& declaringClass,
     const RuntimeValue& value
 )
 {
@@ -3558,6 +4988,49 @@ static bool nokiFieldTypeMatches(
 
     case TypeNode::VECTOR:
         return value.isVector();
+
+    case TypeNode::FUNCTION_TYPE:
+    {
+        if (value.is<void*>())
+            return true;
+
+        if (!value.isObject())
+            return false;
+
+        const RuntimeObject* object =
+            resolveRuntimeObjectReference(value.getObject());
+        return dynamic_cast<const FunctionRef*>(object) != nullptr;
+    }
+
+    case TypeNode::CLASSTYPE:
+    {
+        // Por segurança, o valor "zero" de um campo de classe é
+        // null, e null é sempre um valor válido para um campo ou
+        // parâmetro de tipo de classe.
+        if (value.is<void*>())
+            return true;
+
+        if (!value.isObject())
+            return false;
+
+        const auto* instance =
+            dynamic_cast<const NokiClassInstance*>(
+                value.getObject()
+            );
+
+        if (instance == nullptr)
+            return false;
+
+        const NokiClass& expectedClass =
+            resolveNokiClassType(
+                classTypeName,
+                declaringClass
+            );
+
+        return
+            getCanonicalNokiClass(*instance)
+                .isSameOrDerivedFrom(expectedClass);
+    }
 
     default:
         return false;
@@ -3641,8 +5114,20 @@ EvalResult Interpreter::instantiateNokiClass(
         );
     }
 
-    const ASTNode& declaration =
-        classDefinition.getDeclaration();
+    // Cadeia de herança, da classe base mais antiga até à
+    // classe instanciada.
+    std::vector<const NokiClass*> chain;
+
+    for (
+        const NokiClass* candidate = &classDefinition;
+        candidate != nullptr;
+        candidate = candidate->getBaseDefinition()
+    )
+    {
+        chain.push_back(candidate);
+    }
+
+    std::reverse(chain.begin(), chain.end());
 
     // Criar a instância sob ownership RAII.
     auto instance =
@@ -3652,83 +5137,81 @@ EvalResult Interpreter::instantiateNokiClass(
             classDefinition.getModuleEnvironment()
         );
 
-    std::vector<const ASTNode*> fields;
+    // Campos declarados por cada classe da cadeia,
+    // pela mesma ordem de chain.
+    std::vector<std::vector<const ASTNode*>> chainFields(
+        chain.size()
+    );
 
-    fields.reserve(declaration.children.size());
-
-    // Primeiro criar todos os campos com valores predefinidos.
-    for (const auto& member : declaration.children)
+    // Primeiro criar todos os campos de toda a cadeia com os
+    // valores predefinidos: zero de cada tipo (0, 0.0, false,
+    // texto vazio ou vetor vazio). Cada campo existe uma única
+    // vez na instância, mesmo quando é herdado.
+    for (size_t level = 0; level < chain.size(); ++level)
     {
-        if (
-            member == nullptr ||
-            member->getType() !=
-                TypeNode::CLASS_FIELD_DECLARATION
-        )
-        {
-            continue;
-        }
+        const ASTNode& declaration =
+            chain[level]->getDeclaration();
 
-        if (
-            member->children.size() != 2 ||
-            member->children[0] == nullptr ||
-            member->children[0]->getType() !=
-                TypeNode::VARIABLE ||
-            member->children[1] == nullptr
-        )
+        chainFields[level].reserve(declaration.children.size());
+
+        for (const auto& member : declaration.children)
         {
-            throw std::runtime_error(
-                "Invalid Noki class field declaration."
+            if (
+                member == nullptr ||
+                member->getType() !=
+                    TypeNode::CLASS_FIELD_DECLARATION
+            )
+            {
+                continue;
+            }
+
+            if (
+                member->children.size() < 2 ||
+                member->children[0] == nullptr ||
+                member->children[0]->getType() !=
+                    TypeNode::VARIABLE ||
+                member->children[1] == nullptr
+            )
+            {
+                throw std::runtime_error(
+                    "Invalid Noki class field declaration."
+                );
+            }
+
+            const std::string fieldName(
+                member->children[0]->getString()
             );
+
+            instance->createField(
+                fieldName,
+                defaultNokiFieldValue(member->getTypeNode())
+            );
+
+            chainFields[level].push_back(member.get());
         }
-
-        const std::string fieldName(
-            member->children[0]->getString()
-        );
-
-        instance->createField(
-            fieldName,
-            defaultNokiFieldValue(member->getTypeNode())
-        );
-
-        fields.push_back(member.get());
     }
 
-    // Inicializar os campos no contexto do módulo.
+    // Inicializar os campos classe a classe, da base para a
+    // derivada, no contexto do módulo da classe que os declara.
+    for (size_t level = 0; level < chain.size(); ++level)
     {
+        const NokiClass& levelClass = *chain[level];
+
         NokiClassEnvironmentScope scope(
-            classDefinition.getModuleEnvironment()
+            levelClass.getModuleEnvironment()
         );
 
         runtime.current->setExecutionReceiver(
-            instance.get()
+            instance.get(),
+            levelClass.getCanonicalDefinitionID()
         );
 
         // Todas as referências são criadas depois
         // de existirem todos os campos.
-        for (const ASTNode* field : fields)
-        {
-            const std::string fieldName(
-                field->children[0]->getString()
-            );
-
-            RuntimeValue* value =
-                instance->findField(fieldName);
-
-            if (value == nullptr)
-            {
-                throw std::runtime_error(
-                    "Noki class field storage is inconsistent."
-                );
-            }
-
-            runtime.current->createReference(
-                fieldName,
-                value
-            );
-        }
+        exposeNokiFields(*instance, levelClass);
 
         // Avaliar os inicializadores pela ordem da declaração.
-        for (const ASTNode* field : fields)
+        for (const ASTNode* field : chainFields[level])
         {
             const std::string fieldName(
                 field->children[0]->getString()
@@ -3756,9 +5239,20 @@ EvalResult Interpreter::instantiateNokiClass(
             const TypeNode fieldType =
                 field->getTypeNode();
 
+            const std::string fieldClassTypeName =
+                (
+                    fieldType == TypeNode::CLASSTYPE &&
+                    field->children.size() == 3 &&
+                    field->children[2] != nullptr
+                )
+                    ? std::string(field->children[2]->getString())
+                    : std::string();
+
             if (
                 !nokiFieldTypeMatches(
                     fieldType,
+                    fieldClassTypeName,
+                    levelClass,
                     initialValue.value
                 )
             )
@@ -3786,12 +5280,16 @@ EvalResult Interpreter::instantiateNokiClass(
 
     // Executar o construtor através do executor normal.
     //
+    // Numa classe derivada, o init começa por chamar o init da
+    // base (explícita ou implicitamente), pelo que a cadeia de
+    // construtores corre da base para a derivada.
+    //
     // true permite a construção sem argumentos quando
     // a classe não declara qualquer init.
     EvalResult constructorResult =
         evalNokiMethodCall(
             callNode,
-            declaration,
+            classDefinition,
             "init",
             *instance,
             true
@@ -3809,6 +5307,66 @@ EvalResult Interpreter::instantiateNokiClass(
         RuntimeValue::fromObject(std::move(instance)),
         FlowControl::NONE
     };
+}
+
+EvalResult Interpreter::evalClassBaseInit(
+    const ASTNode& node
+)
+{
+    if (
+        node.getType() != TypeNode::CLASS_BASE_INIT ||
+        node.children.empty()
+    )
+    {
+        throw std::runtime_error(
+            "Invalid Noki base class initializer."
+        );
+    }
+
+    if (runtime.current == nullptr)
+    {
+        throw std::runtime_error(
+            "Base class initializer used outside a Noki init."
+        );
+    }
+
+    // O receiver é a instância que está a ser construída e a
+    // classe em execução é a que declara o init atual.
+    auto* instance =
+        dynamic_cast<NokiClassInstance*>(
+            runtime.current->getExecutionReceiver()
+        );
+
+    const NokiClass* executingClass =
+        findExecutingNokiClass();
+
+    if (instance == nullptr || executingClass == nullptr)
+    {
+        throw std::runtime_error(
+            "Base class initializer used outside a Noki init."
+        );
+    }
+
+    const NokiClass* baseClass =
+        executingClass->getBaseDefinition();
+
+    if (baseClass == nullptr)
+    {
+        throw std::runtime_error(
+            "Noki class '" + executingClass->getClassName() +
+            "' has no base class."
+        );
+    }
+
+    // allowDefaultConstruction permite que uma base sem init
+    // seja inicializada sem argumentos.
+    return evalNokiMethodCall(
+        node,
+        *baseClass,
+        "init",
+        *instance,
+        true
+    );
 }
 
 EvalResult Interpreter::evalClassDeclaration(
@@ -3855,6 +5413,8 @@ EvalResult Interpreter::evalClassDeclaration(
     }
 
     if (
+        className == "iter" ||
+        className == "next" ||
         moduleEnvironment->existLocal(className) ||
         moduleEnvironment->existLocalNokiFunction(className) ||
         builtin::findFunction(className) != nullptr
@@ -3888,6 +5448,14 @@ EvalResult Interpreter::evalClassDeclaration(
         );
     }
 
+    // Resolver a classe base antes de registar qualquer tipo,
+    // para que uma base inexistente não deixe registos por desfazer.
+    const RuntimeObjectInstanceID baseDefinitionID =
+        NokiClass::resolveBaseDefinitionID(
+            node,
+            *moduleEnvironment
+        );
+
     const RuntimeObjectTypeID metaTypeID =
         runtime.getNokiClassMetaTypeID();
 
@@ -3915,7 +5483,9 @@ EvalResult Interpreter::evalClassDeclaration(
                 qualifiedName,
                 classTypeID,
                 moduleEnvironment,
-                std::move(declarationCopy)
+                std::move(declarationCopy),
+                NokiClass::INVALID_CANONICAL_ID,
+                baseDefinitionID
             );
 
         classObject->establishCanonicalIdentity();
@@ -4002,61 +5572,253 @@ static const NokiClass& getCanonicalNokiClass(
     return *classDefinition;
 }
 
-static const ASTNode* findNokiClassMethod(
-    const ASTNode& declaration,
-    const std::string& methodName
+// Mesma regra de assinatura do parser: tipos dos parâmetros, por ordem.
+static bool sameParameterTypes(
+    const std::vector<FunctionParameter>& left,
+    const std::vector<FunctionParameter>& right
 )
 {
-    const ASTNode* found = nullptr;
+    if (left.size() != right.size())
+        return false;
 
-    if (methodName == "init")
-        return nullptr;
-
-    for (const auto& member : declaration.children)
+    for (size_t i = 0; i < left.size(); ++i)
     {
+        if (left[i].getType() != right[i].getType())
+            return false;
+
+        // Para parâmetros de tipo de classe, o nome da classe
+        // também faz parte da assinatura: 'Animal' e 'Dog' são
+        // tipos diferentes, mesmo sendo ambos CLASSTYPE.
         if (
-            member == nullptr ||
-            member->getType() !=
-                TypeNode::FUNCTION_DECLARATION ||
-            member->children.size() != 2 ||
-            member->children[0] == nullptr ||
-            member->children[0]->getType() !=
-                TypeNode::VARIABLE
+            left[i].getType() == TypeNode::CLASSTYPE &&
+            left[i].getClassTypeName() !=
+                right[i].getClassTypeName()
         )
         {
-            continue;
+            return false;
         }
-
-        if (
-            member->children[0]->getString() != methodName
-        )
-        {
-            continue;
-        }
-
-        if (found != nullptr)
-        {
-            throw std::runtime_error(
-                "Duplicate method '" + methodName +
-                "' in Noki class declaration."
-            );
-        }
-
-        found = member.get();
     }
 
-    return found;
+    return true;
+}
+
+static std::vector<MethodCandidate> collectNokiMethodCandidates(
+    const NokiClass& startClass,
+    const std::string& methodName,
+    bool isInit
+)
+{
+    std::vector<MethodCandidate> candidates;
+
+    for (
+        const NokiClass* owner = &startClass;
+        owner != nullptr;
+        owner = isInit ? nullptr : owner->getBaseDefinition()
+    )
+    {
+        for (const auto& member : owner->getDeclaration().children)
+        {
+            if (
+                member == nullptr ||
+                member->getType() !=
+                    TypeNode::FUNCTION_DECLARATION ||
+                member->children.size() != 2 ||
+                member->children[0] == nullptr ||
+                member->children[0]->getType() !=
+                    TypeNode::VARIABLE
+            )
+            {
+                continue;
+            }
+
+            if (
+                member->children[0]->getString() !=
+                methodName
+            )
+            {
+                continue;
+            }
+
+            const auto* parameterStorage =
+                std::get_if<
+                    std::unique_ptr<
+                        std::vector<FunctionParameter>
+                    >
+                >(&member->as);
+
+            if (
+                parameterStorage == nullptr ||
+                !*parameterStorage
+            )
+            {
+                throw std::runtime_error(
+                    "Invalid Noki method parameter declaration."
+                );
+            }
+
+            const auto* parameters =
+                parameterStorage->get();
+
+            // init nunca admite parâmetros MUT.
+            if (isInit)
+            {
+                for (const FunctionParameter& parameter : *parameters)
+                {
+                    if (
+                        parameter.getMode() ==
+                        FunctionParameterMode::MUT
+                    )
+                    {
+                        throw std::runtime_error(
+                            "Noki init parameters cannot use mut."
+                        );
+                    }
+                }
+            }
+
+            // Sobrescrita: uma declaração mais derivada com a mesma
+            // assinatura oculta a declaração da base.
+            if (!isInit)
+            {
+                bool hidden = false;
+
+                for (const MethodCandidate& existing : candidates)
+                {
+                    if (
+                        sameParameterTypes(
+                            *existing.parameters,
+                            *parameters
+                        )
+                    )
+                    {
+                        hidden = true;
+                        break;
+                    }
+                }
+
+                if (hidden)
+                    continue;
+            }
+
+            candidates.push_back({
+                member.get(),
+                parameters,
+                owner
+            });
+        }
+    }
+
+    return candidates;
+}
+
+static const NokiClass* findExecutingNokiClass()
+{
+    if (runtime.current == nullptr)
+        return nullptr;
+
+    const RuntimeObjectInstanceID classID =
+        runtime.current->getExecutionClassID();
+
+    if (classID == Environment::INVALID_EXECUTION_CLASS_ID)
+        return nullptr;
+
+    const auto* classDefinition =
+        dynamic_cast<const NokiClass*>(
+            runtime.objects.findInstance(classID)
+        );
+
+    if (
+        classDefinition == nullptr ||
+        !classDefinition->isCanonical()
+    )
+    {
+        throw std::runtime_error(
+            "Executing Noki class definition is unavailable."
+        );
+    }
+
+    return classDefinition;
+}
+
+static void exposeNokiFields(
+    NokiClassInstance& instance,
+    const NokiClass& executingClass
+)
+{
+    const RuntimeObjectInstanceID executingID =
+        executingClass.getCanonicalDefinitionID();
+
+    for (
+        const NokiClass* owner = &executingClass;
+        owner != nullptr;
+        owner = owner->getBaseDefinition()
+    )
+    {
+        const bool isExecutingClass =
+            owner->getCanonicalDefinitionID() == executingID;
+
+        for (const auto& member : owner->getDeclaration().children)
+        {
+            if (
+                member == nullptr ||
+                member->getType() !=
+                    TypeNode::CLASS_FIELD_DECLARATION ||
+                member->children.size() < 2 ||
+                member->children[0] == nullptr ||
+                member->children[0]->getType() !=
+                    TypeNode::VARIABLE
+            )
+            {
+                continue;
+            }
+
+            // Os campos privados de um ancestral não são visíveis
+            // às classes derivadas.
+            if (
+                !isExecutingClass &&
+                member->accessModifier ==
+                    ASTNode::AccessModifier::PRIVATE
+            )
+            {
+                continue;
+            }
+
+            const std::string fieldName(
+                member->children[0]->getString()
+            );
+
+            RuntimeValue* value =
+                instance.findField(fieldName);
+
+            if (value == nullptr)
+            {
+                throw std::runtime_error(
+                    "Noki class field storage is inconsistent."
+                );
+            }
+
+            runtime.current->createReference(
+                fieldName,
+                value
+            );
+        }
+    }
 }
 
 EvalResult Interpreter::evalNokiMethodCall(
     const ASTNode& callNode,
-    const ASTNode& classDeclaration,
+    const NokiClass& declaringClass,
     const std::string& methodName,
     NokiClassInstance& instance,
     bool allowDefaultConstruction)
 {
+    // A chamada pode ser uma chamada normal ou a cláusula
+    // default(...) do init de uma classe derivada.
     if (
-        callNode.getType() != TypeNode::FUNCTION_CALL ||
+        (
+            callNode.getType() != TypeNode::FUNCTION_CALL &&
+            callNode.getType() != TypeNode::CLASS_BASE_INIT
+        ) ||
         callNode.children.empty()
     )
     {
@@ -4065,87 +5827,44 @@ EvalResult Interpreter::evalNokiMethodCall(
         );
     }
 
+    // init é sempre procurado só na classe indicada. Os métodos normais
+    // são procurados em toda a cadeia, a partir de declaringClass, que
+    // nesse caso é a classe de onde começa a procura (a classe real da
+    // instância).
     const bool isInit =
         methodName == "init";
 
+    return resolveAndCallNokiMethod(
+        collectNokiMethodCandidates(
+            declaringClass,
+            methodName,
+            isInit
+        ),
+        callNode,
+        methodName,
+        declaringClass,
+        instance,
+        isInit,
+        allowDefaultConstruction
+    );
+}
+
+// Recebe os candidatos já recolhidos (ver collectNokiMethodCandidates)
+// e faz o resto da chamada: seleção da sobrecarga, verificação de
+// acesso e execução do corpo. Partilhada entre Interpreter::
+// evalNokiMethodCall e os pontos de despacho que já tiveram de
+// recolher os candidatos antes, para saber se o método existe.
+EvalResult Interpreter::resolveAndCallNokiMethod(
+    std::vector<MethodCandidate> candidates,
+    const ASTNode& callNode,
+    const std::string& methodName,
+    const NokiClass& declaringClass,
+    NokiClassInstance& instance,
+    bool isInit,
+    bool allowDefaultConstruction)
+{
     const size_t argumentCount =
         callNode.children.size() - 1;
-
-    struct MethodCandidate
-    {
-        const ASTNode* declaration;
-
-        const std::vector<FunctionParameter>* parameters;
-    };
-
-    std::vector<MethodCandidate> candidates;
-
-    // Localizar todas as declarações do método.
-    for (const auto& member : classDeclaration.children)
-    {
-        if (
-            member == nullptr ||
-            member->getType() !=
-                TypeNode::FUNCTION_DECLARATION ||
-            member->children.size() != 2 ||
-            member->children[0] == nullptr ||
-            member->children[0]->getType() !=
-                TypeNode::VARIABLE
-        )
-        {
-            continue;
-        }
-
-        if (
-            member->children[0]->getString() !=
-            methodName
-        )
-        {
-            continue;
-        }
-
-        const auto* parameterStorage =
-            std::get_if<
-                std::unique_ptr<
-                    std::vector<FunctionParameter>
-                >
-            >(&member->as);
-
-        if (
-            parameterStorage == nullptr ||
-            !*parameterStorage
-        )
-        {
-            throw std::runtime_error(
-                "Invalid Noki method parameter declaration."
-            );
-        }
-
-        const auto* parameters =
-            parameterStorage->get();
-
-        // init nunca admite parâmetros MUT.
-        if (isInit)
-        {
-            for (const FunctionParameter& parameter : *parameters)
-            {
-                if (
-                    parameter.getMode() ==
-                    FunctionParameterMode::MUT
-                )
-                {
-                    throw std::runtime_error(
-                        "Noki init parameters cannot use mut."
-                    );
-                }
-            }
-        }
-
-        candidates.push_back({
-            member.get(),
-            parameters
-        });
-    }
 
     // Ausência de init.
     if (candidates.empty())
@@ -4166,7 +5885,7 @@ EvalResult Interpreter::evalNokiMethodCall(
         {
             throw std::runtime_error(
                 "Noki class '" +
-                getCanonicalNokiClass(instance).getClassName() +
+                declaringClass.getClassName() +
                 "' has no matching init constructor."
             );
         }
@@ -4174,16 +5893,6 @@ EvalResult Interpreter::evalNokiMethodCall(
         throw std::runtime_error(
             "Method '" + methodName +
             "' not found in Noki class."
-        );
-    }
-
-    // Métodos normais continuam a exigir uma única declaração.
-    if (!isInit && candidates.size() != 1)
-    {
-        throw std::runtime_error(
-            "Duplicate method '" +
-            methodName +
-            "' in Noki class declaration."
         );
     }
 
@@ -4210,6 +5919,32 @@ EvalResult Interpreter::evalNokiMethodCall(
             std::to_string(argumentCount) +
             " arguments."
         );
+    }
+
+    // Os argumentos são avaliados antes de se escolher a sobrecarga,
+    // por isso os modos de cada posição têm de ser iguais entre as
+    // candidatas com esta aridade. Caso contrário, erro explícito.
+    if (!isInit && arityCandidates.size() > 1)
+    {
+        const auto& firstParameters =
+            *arityCandidates[0].parameters;
+
+        for (const MethodCandidate& candidate : arityCandidates)
+        {
+            for (size_t i = 0; i < argumentCount; ++i)
+            {
+                if (
+                    (*candidate.parameters)[i].getMode() !=
+                    firstParameters[i].getMode()
+                )
+                {
+                    throw std::runtime_error(
+                        "Overloads of '" + methodName +
+                        "' must use the same parameter modes."
+                    );
+                }
+            }
+        }
     }
 
     std::vector<RuntimeValue> argumentValues(
@@ -4363,6 +6098,8 @@ EvalResult Interpreter::evalNokiMethodCall(
                 value == nullptr ||
                 !nokiFieldTypeMatches(
                     (*candidate.parameters)[i].getType(),
+                    (*candidate.parameters)[i].getClassTypeName(),
+                    *candidate.owner,
                     *value
                 )
             )
@@ -4474,11 +6211,15 @@ EvalResult Interpreter::evalNokiMethodCall(
     const auto& parameters =
         *bestCandidates[0]->parameters;
 
+    // Classe que declara a sobrecarga escolhida.
+    const NokiClass& owner =
+        *bestCandidates[0]->owner;
+
     // Verificar o acesso à sobrecarga selecionada.
     if (
         !canAccessNokiMember(
             selectedMethod,
-            instance
+            owner
         )
     )
     {
@@ -4491,23 +6232,19 @@ EvalResult Interpreter::evalNokiMethodCall(
     // Validar a identidade canónica da instância.
     (void)getCanonicalNokiClass(instance);
 
-    // Entrar no âmbito do módulo da classe.
+    // Entrar no âmbito do módulo da classe que declara a sobrecarga.
     NokiClassEnvironmentScope scope(
-        instance.getModuleEnvironment()
+        owner.getModuleEnvironment()
     );
 
     runtime.current->setExecutionReceiver(
-        &instance
+        &instance,
+        owner.getCanonicalDefinitionID()
     );
 
-    // Disponibilizar os campos como referências.
-    for (auto& [fieldName, fieldValue] : instance.getFields())
-    {
-        runtime.current->createReference(
-            fieldName,
-            &fieldValue
-        );
-    }
+    // Disponibilizar como referências os campos visíveis à classe
+    // que declara a sobrecarga.
+    exposeNokiFields(instance, owner);
 
     // Criar ambiente próprio para parâmetros e variáveis locais.
     runtime.pushEnvironment();
@@ -4613,7 +6350,7 @@ EvalResult Interpreter::evalNokiMethodCall(
 
 static bool canAccessNokiMember(
     const ASTNode& memberDeclaration,
-    const NokiClassInstance& targetInstance
+    const NokiClass& declaringClass
 )
 {
     if (
@@ -4624,8 +6361,6 @@ static bool canAccessNokiMember(
         return true;
     }
 
-    // Nesta fase, private e protected só são acessíveis
-    // no contexto de execução da mesma classe.
     if (
         memberDeclaration.accessModifier !=
             ASTNode::AccessModifier::PRIVATE &&
@@ -4639,16 +6374,23 @@ static bool canAccessNokiMember(
     if (runtime.current == nullptr)
         return false;
 
-    RuntimeObject* receiver =
-        runtime.current->getExecutionReceiver();
+    const NokiClass* executingClass =
+        findExecutingNokiClass();
 
-    auto* activeInstance =
-        dynamic_cast<NokiClassInstance*>(receiver);
-
-    if (activeInstance == nullptr)
+    if (executingClass == nullptr)
         return false;
 
-    return
-        activeInstance->getCanonicalDefinitionID() ==
-        targetInstance.getCanonicalDefinitionID();
+    // private: apenas a classe que declara o membro.
+    if (
+        memberDeclaration.accessModifier ==
+        ASTNode::AccessModifier::PRIVATE
+    )
+    {
+        return
+            executingClass->getCanonicalDefinitionID() ==
+            declaringClass.getCanonicalDefinitionID();
+    }
+
+    // protected: a classe que declara o membro e as suas derivadas.
+    return executingClass->isSameOrDerivedFrom(declaringClass);
 }
