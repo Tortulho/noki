@@ -1,6 +1,7 @@
 #ifndef NOKILIB_MANAGER
 #define NOKILIB_MANAGER
 
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -9,6 +10,7 @@
 #include "lib.hpp"
 #include "libinitializer.hpp"
 #include "nokiModule.hpp"
+#include "runtime/objects/functionRegistry.hpp"
 
 enum class NokiLibraryImportResult
 {
@@ -21,7 +23,10 @@ class LibraryManager
 {
 public:
 
-    explicit LibraryManager(RuntimeObjectManager& objectManager);
+    explicit LibraryManager(
+        RuntimeObjectManager& objectManager,
+        FunctionRegistry& functionRegistry
+    );
 
     void registerLibrary(Library library); //regista uma biblioteca
 
@@ -40,7 +45,10 @@ public:
 
 private:
 
+    static std::filesystem::path resolveNokiRoot();
+
     RuntimeObjectManager& objectManager;
+    FunctionRegistry& functionRegistry;
     std::unordered_map<std::string, Library> libraries;
     std::unordered_set<std::string> importedLibraries;
     std::unordered_map< std::string,std::unique_ptr<LibraryInitializer> > initializers;

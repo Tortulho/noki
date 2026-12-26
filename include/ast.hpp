@@ -40,6 +40,7 @@ class ASTNode {
             LESS_EQUAL,
             GREATER,
             GREATER_EQUAL,
+            IN,
 
             // Lógicos
             AND,
@@ -71,6 +72,7 @@ class ASTNode {
         static std::unique_ptr<ASTNode> ast_newString(std::string_view text);
         static std::unique_ptr<ASTNode> ast_newBool(bool ASTValue);
         static std::unique_ptr<ASTNode> ast_newVar(std::string_view text);
+        static std::unique_ptr<ASTNode> ast_newThis();
         static std::unique_ptr<ASTNode> ast_newBinary(TypeOp op,
                                     std::unique_ptr<ASTNode> left,
                                     std::unique_ptr<ASTNode> right);
@@ -90,6 +92,10 @@ class ASTNode {
             std::unique_ptr<ASTNode> falseBlock); 
         static std::unique_ptr<ASTNode> ast_newWhile(
             std::unique_ptr<ASTNode> condition,
+            std::unique_ptr<ASTNode> block);
+        static std::unique_ptr<ASTNode> ast_newFor(
+            std::unique_ptr<ASTNode> variable,
+            std::unique_ptr<ASTNode> iterable,
             std::unique_ptr<ASTNode> block);
         static std::unique_ptr<ASTNode> ast_newImport(std::string_view name);
         static std::unique_ptr<ASTNode> ast_newMemberAccess(
@@ -111,11 +117,16 @@ class ASTNode {
         static std::unique_ptr<ASTNode> ast_newClassDeclaration(
             std::unique_ptr<ASTNode> name
         );
+        // classTypeName só é usado quando fieldType é CLASSTYPE: é
+        // o nome da classe Noki declarada como tipo do campo (por
+        // exemplo, 'Animal' em 'Animal : pet'). Quando não vazio,
+        // fica guardado como um 3.º filho da declaração do campo.
         static std::unique_ptr<ASTNode> ast_newClassFieldDeclaration(
             TypeNode fieldType,
             std::unique_ptr<ASTNode> name,
             std::unique_ptr<ASTNode> defaultValue,
-            AccessModifier accessModifier = AccessModifier::PUBLIC
+            AccessModifier accessModifier = AccessModifier::PUBLIC,
+            std::string_view classTypeName = {}
         );
         
         TypeNode getType() const {return type;}

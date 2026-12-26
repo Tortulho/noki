@@ -1,0 +1,5 @@
+func invoke(func: callback) {
+    return callback()
+}
+
+invoke(42)

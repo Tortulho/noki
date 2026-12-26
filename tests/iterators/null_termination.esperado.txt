@@ -1,0 +1,11 @@
+NULL IS NOT ZERO
+false
+true
+VECTOR NULL TERMINATES
+1
+null
+null
+CUSTOM NULL IS TERMINAL
+7
+null
+null

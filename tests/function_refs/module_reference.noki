@@ -1,0 +1,4 @@
+import math
+
+callback = ref(math.getX())
+say(callback())

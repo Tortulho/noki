@@ -1,0 +1,6 @@
+func add(int: a, int: b) {
+    return a + b
+}
+
+callback = ref(add())
+callback("not an integer", 2)

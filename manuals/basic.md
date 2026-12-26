@@ -42,7 +42,7 @@ c = a + b
 d = a - b
 e = a * b
 f = a / b
-h = a ** b (pow)
+h = a ^ b
 ```
 
 Expressions can also be used directly:
@@ -150,7 +150,60 @@ See the Vector manual for the complete list of available methods.
 
 ---
 
-## 6. Functions
+## 6. Arrays
+
+An `Array` is a dynamically sized container whose elements all have the same declared type. Unlike a Noki `vector`, an `Array` does not accept a mixture of element types. Its size can change, but its element type remains fixed unless `convertto()` is used.
+
+Import the library with:
+
+```noki
+import array
+```
+
+The supported element types are `int`, `float`, `bool`, `string`, `vector`, `array` and `object`. Type names are case-sensitive. For example, `Array("int")` accepts integers, not floating-point values. The library does not automatically convert values when they are inserted or modified. A `vector` element is stored as one Array element and may itself contain different types.
+
+### Creating Arrays
+
+```noki
+import array
+
+numbers = Array("int")
+initialNumbers = Array("int", [10, 20, 30])
+words = create("string")
+colors = createFrom("string", ["red", "green", "blue"])
+```
+
+### Common operations
+
+```noki
+numbers = Array("int", [10, 20, 30])
+
+numbers.append(40)          # Add one element
+numbers.extend([50, 60])    # Add the elements of a Noki vector
+numbers.modify(0, 5)        # Replace the element at position 0
+
+println(numbers.get(0))    # 5
+println(numbers.size())    # 6
+println(numbers.empty())   # false
+println(numbers.find(30))  # 2; returns -1 when not found
+println(numbers.count(5))  # 1
+
+numbers.sort()              # Sort supported element types in ascending order
+last = numbers.pop(-1)      # Remove and return the last element
+numbers.clear()             # Remove all elements
+```
+
+`get()` and `pop()` accept negative positions, counted from the end. `append()` adds one element, while `extend()` adds the elements of another Array or a Noki vector. Values passed to these operations must match the Array's declared type.
+
+`sort()` supports Arrays of `int`, `float` and `string`. Arrays of `vector` can also be sorted lexicographically when their inner vectors meet the homogeneity requirements. `bool`, `array` and `object` Arrays are not sortable in the current implementation.
+
+`convertto(new_type)` converts the elements between the scalar types `int`, `float`, `bool` and `string`, when the values can be represented in the destination type. It does not convert compound types such as `vector`, `array` or `object`.
+
+For the complete method reference, see [the English Array manual](array.en.md).
+
+---
+
+## 7. Functions
 
 Functions are defined with parameters and a body:
 
@@ -170,7 +223,7 @@ println(result)
 
 ---
 
-## 7. Return
+## 8. Return
 
 A function can return a value using `return`:
 
@@ -196,7 +249,7 @@ Output:
 
 ---
 
-## 8. Conditions
+## 9. Conditions
 
 The basic conditional structure is:
 
@@ -222,7 +275,7 @@ else
 
 ---
 
-## 9. While Loops
+## 10. While Loops
 
 A `while` loop keeps running while its condition is true:
 
@@ -238,7 +291,7 @@ while (i < 5)
 
 ---
 
-## 10. Break and Continue
+## 11. Break and Continue
 
 `break` immediately terminates the current loop:
 
@@ -270,7 +323,7 @@ while (i < 10)
 
 ---
 
-## 11. Builtin Functions
+## 12. Builtin Functions
 
 Noki provides several globally available builtin functions.
 
@@ -330,13 +383,14 @@ println(name)
 
 ---
 
-## 12. Libraries
+## 13. Libraries
 
 Libraries are imported with the `import` statement:
 
 ```noki
 import string
 import vector
+import array
 ```
 
 After importing a library, its functionality becomes available to the corresponding value types.
@@ -371,7 +425,7 @@ The correct implementation is selected automatically according to the receiver's
 
 ---
 
-## 13. Move
+## 14. Move
 
 The `<-` operator performs a move:
 
@@ -386,7 +440,7 @@ The destination receives ownership of the moved value.
 
 ---
 
-## 14. Null
+## 15. Null
 
 `null` represents the absence of a value:
 
@@ -405,11 +459,12 @@ function test()
 
 ---
 
-## 15. Example Program
+## 16. Example Program
 
 ```noki
 import string
 import vector
+import array
 
 name = "Noki"
 age = 1
@@ -426,6 +481,10 @@ v.pushback(5)
 
 println(v)
 println(v.size())
+
+values = Array("int", [3, 1, 2])
+values.sort()
+println(values)
 
 if (v.size() > 3)
 {
@@ -449,13 +508,14 @@ Noki
 Noki Language
 [1, 2, 3, 4, 5]
 5
+[1, 2, 3]
 Vector has more than 3 elements
 20
 ```
 
 ---
 
-## 16. General Structure
+## 17. General Structure
 
 A Noki program can combine these features:
 
@@ -529,7 +589,7 @@ c = a + b
 d = a - b
 e = a * b
 f = a / b
-h = a ** b (pow / potência)
+h = a ^ b
 ```
 
 Também podem ser utilizadas expressões:
@@ -637,7 +697,60 @@ println(v)
 
 ---
 
-## 6. Funções
+## 6. Arrays
+
+Um `Array` é um contentor de tamanho dinâmico cujos elementos têm todos o mesmo tipo declarado. Ao contrário de um `vector` Noki, um `Array` não aceita uma mistura de tipos de elementos. O seu tamanho pode variar, mas o tipo dos elementos mantém-se fixo, a menos que seja utilizada a operação `convertto()`.
+
+Importa a biblioteca com:
+
+```noki
+import array
+```
+
+Os tipos de elementos suportados são `int`, `float`, `bool`, `string`, `vector`, `array` e `object`. Os nomes dos tipos distinguem maiúsculas de minúsculas. Por exemplo, `Array("int")` aceita inteiros, não valores de vírgula flutuante. A biblioteca não converte automaticamente os valores quando são inseridos ou alterados. Um elemento do tipo `vector` é armazenado como um único elemento do Array e pode, por sua vez, conter tipos diferentes.
+
+### Criar Arrays
+
+```noki
+import array
+
+numbers = Array("int")
+initialNumbers = Array("int", [10, 20, 30])
+words = create("string")
+colors = createFrom("string", ["red", "green", "blue"])
+```
+
+### Operações comuns
+
+```noki
+numbers = Array("int", [10, 20, 30])
+
+numbers.append(40)          # Adiciona um elemento
+numbers.extend([50, 60])    # Adiciona os elementos de um vector Noki
+numbers.modify(0, 5)        # Substitui o elemento na posição 0
+
+println(numbers.get(0))    # 5
+println(numbers.size())    # 6
+println(numbers.empty())   # false
+println(numbers.find(30))  # 2; devolve -1 se não encontrar
+println(numbers.count(5))  # 1
+
+numbers.sort()              # Ordena tipos de elementos suportados por ordem crescente
+last = numbers.pop(-1)      # Remove e devolve o último elemento
+numbers.clear()             # Remove todos os elementos
+```
+
+`get()` e `pop()` aceitam posições negativas, contadas a partir do fim. `append()` adiciona um elemento, enquanto `extend()` adiciona os elementos de outro Array ou de um vector Noki. Os valores passados a estas operações têm de corresponder ao tipo declarado para o Array.
+
+`sort()` suporta Arrays de `int`, `float` e `string`. Os Arrays de `vector` também podem ser ordenados lexicograficamente, desde que os vectors internos cumpram os requisitos de homogeneidade. Na implementação actual, não é possível ordenar Arrays de `bool`, `array` ou `object`.
+
+`convertto(new_type)` converte os elementos entre os tipos escalares `int`, `float`, `bool` e `string`, quando os valores podem ser representados no tipo de destino. Não converte tipos compostos como `vector`, `array` ou `object`.
+
+Para a referência completa dos métodos, consulta [o manual de Array em português](array.pt.md).
+
+---
+
+## 7. Funções
 
 Uma função Noki é definida com parâmetros e um corpo.
 
@@ -659,7 +772,7 @@ println(resultado)
 
 ---
 
-## 7. Return
+## 8. Return
 
 Uma função pode devolver um valor usando `return`:
 
@@ -685,7 +798,7 @@ Resultado:
 
 ---
 
-## 8. Condições
+## 9. Condições
 
 A estrutura básica é:
 
@@ -711,7 +824,7 @@ else
 
 ---
 
-## 9. While
+## 10. While
 
 Um ciclo `while` executa enquanto a condição for verdadeira:
 
@@ -727,7 +840,7 @@ while (i < 5)
 
 ---
 
-## 10. Break e Continue
+## 11. Break e Continue
 
 `break` termina imediatamente o ciclo:
 
@@ -759,7 +872,7 @@ while (i < 10)
 
 ---
 
-## 11. Funções Builtin
+## 12. Funções Builtin
 
 O Noki possui algumas funções disponíveis globalmente.
 
@@ -819,13 +932,14 @@ println(nome)
 
 ---
 
-## 12. Libraries
+## 13. Libraries
 
 Libraries podem ser importadas com:
 
 ```noki
 import string
 import vector
+import array
 ```
 
 Depois podem ser utilizados os métodos associados aos valores.
@@ -860,7 +974,7 @@ Cada chamada utiliza automaticamente a implementação correspondente ao tipo do
 
 ---
 
-## 13. Move
+## 14. Move
 
 O operador `<-` realiza um move:
 
@@ -875,7 +989,7 @@ O destino recebe a propriedade do valor movido.
 
 ---
 
-## 14. Null
+## 15. Null
 
 `null` representa a ausência de um valor:
 
@@ -894,11 +1008,12 @@ function teste()
 
 ---
 
-## 15. Exemplo completo
+## 16. Exemplo completo
 
 ```noki
 import string
 import vector
+import array
 
 nome = "Noki"
 idade = 1
@@ -915,6 +1030,10 @@ v.pushback(5)
 
 println(v)
 println(v.size())
+
+values = Array("int", [3, 1, 2])
+values.sort()
+println(values)
 
 if (v.size() > 3)
 {
@@ -938,13 +1057,14 @@ Noki
 Noki Language
 [1, 2, 3, 4, 5]
 5
+[1, 2, 3]
 Vector tem mais de 3 elementos
 20
 ```
 
 ---
 
-## 16. Estrutura geral
+## 17. Estrutura geral
 
 Um programa Noki pode combinar estes elementos livremente:
 

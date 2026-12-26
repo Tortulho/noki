@@ -1,0 +1,6 @@
+func increment(mut int: value) {
+    value += 1
+}
+
+value = 1
+callback = ref(increment(value))

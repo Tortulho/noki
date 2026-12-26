@@ -1,0 +1,260 @@
+# Interface pública Noki para a biblioteca nativa array_native.
+#
+# A classe Array é uma fachada Noki: guarda o objecto C++ NativeArray
+# e encaminha os métodos para ele. Pode ser usada como classe base
+# por especializações Noki (por exemplo IntArray ou StringArray).
+
+import array_native
+
+class Array
+{
+    protected:
+    any : _native
+
+    public:
+    # Constrói um Array vazio do tipo indicado.
+    # Tipos aceites: int, float, bool, string, vector, array e object.
+    func init(string : type)
+    {
+        _native = array_native.create(type)
+    }
+
+    # Constrói um Array do tipo indicado e inicializa-o com os valores.
+    func init(string : type, vector : values)
+    {
+        _native = array_native.create(type, values)
+    }
+
+    # Devolve o tipo de elementos armazenado.
+    func getType()
+    {
+        return _native.getType()
+    }
+
+    # Devolve o número de elementos do Array.
+    func size()
+    {
+        return _native.size()
+    }
+
+    # Devolve true quando o Array não contém elementos.
+    func empty()
+    {
+        return _native.empty()
+    }
+
+    # Devolve o elemento na posição indicada. Aceita índices negativos.
+    func get(int : position)
+    {
+        return _native.get(position)
+    }
+
+    # Substitui o elemento na posição indicada por um valor Noki.
+    func modify(int : position, any : value)
+    {
+        return _native.modify(position, value)
+    }
+
+    # Substitui o elemento na posição indicada por outro Array.
+    func modify(int : position, Array : value)
+    {
+        return _native.modify(position, value)
+    }
+
+    # Procura a primeira ocorrência de value e devolve a sua posição,
+    # ou -1 quando não encontra. Utiliza igualdade interna da biblioteca.
+    func find(any : value)
+    {
+        return _native.find(value)
+    }
+
+    # Procura outro Array por igualdade estrutural.
+    func find(Array : value)
+    {
+        return _native.find(value)
+    }
+
+    # Procura value a partir de from_position até ao fim do Array.
+    func find(any : value, int : from_position)
+    {
+        return _native.find(value, from_position)
+    }
+
+    # Procura value dentro do intervalo [interval[0], interval[1]).
+    func find(any : value, vector : interval)
+    {
+        return _native.find(value, interval)
+    }
+
+    # Procura value dentro do intervalo [from_position, until_position).
+    func find(any : value, int : from_position, int : until_position)
+    {
+        return _native.find(value, from_position, until_position)
+    }
+
+    # Substitui todas as ocorrências de old_value por new_value.
+    func replace(any : old_value, any : new_value)
+    {
+        return _native.replace(old_value, new_value)
+    }
+
+    # Substitui ocorrências de um Array por outro Array.
+    func replace(Array : old_value, Array : new_value)
+    {
+        return _native.replace(old_value, new_value)
+    }
+
+    # Substitui, no máximo, times ocorrências de old_value.
+    func replace(any : old_value, any : new_value, int : times)
+    {
+        return _native.replace(old_value, new_value, times)
+    }
+
+    # Substitui ocorrências dentro do intervalo [interval[0], interval[1]).
+    func replace(any : old_value, any : new_value, vector : interval)
+    {
+        return _native.replace(old_value, new_value, interval)
+    }
+
+    # Substitui ocorrências dentro do intervalo indicado.
+    func replace(any : old_value, any : new_value, int : first_position, int : until_position)
+    {
+        return _native.replace(old_value, new_value, first_position, until_position)
+    }
+
+    # Converte o tipo dos elementos para new_type, quando a conversão é válida.
+    func convertto(string : new_type)
+    {
+        return _native.convertto(new_type)
+    }
+
+    # Acrescenta value ao fim do Array.
+    func append(any : value)
+    {
+        return _native.append(value)
+    }
+
+    # Acrescenta outro Array ao fim do Array actual como um elemento.
+    func append(Array : value)
+    {
+        return _native.append(value)
+    }
+
+    # Alias de append: acrescenta value ao fim do Array.
+    func add(any : value)
+    {
+        return _native.add(value)
+    }
+
+    # Alias de append: acrescenta outro Array como elemento.
+    func add(Array : value)
+    {
+        return _native.add(value)
+    }
+
+    # Acrescenta os elementos de outro Array ao Array actual.
+    func extend(Array : other)
+    {
+        return _native.extend(other)
+    }
+
+    # Acrescenta os elementos de um vector Noki ao Array actual.
+    func extend(vector : values)
+    {
+        return _native.extend(values)
+    }
+
+    # Remove todas as ocorrências de value dentro de interval,
+    # representado por [from_position, until_position).
+    # Devolve o número de elementos removidos e preserva a ordem restante.
+    #
+    # Igualdade suportada:
+    #   - int e float: igualdade numérica, incluindo int-float;
+    #   - bool: igualdade booleana;
+    #   - string: igualdade de conteúdo;
+    #   - vector: igualdade profunda, elemento a elemento;
+    #   - Array: igualdade estrutural recursiva;
+    #   - object: identidade da instância C++.
+    func remove(any : value, vector : interval)
+    {
+        return _native.remove(value, interval)
+    }
+
+    # Remove todas as ocorrências de outro Array por igualdade estrutural,
+    # dentro do intervalo indicado. Devolve o número de elementos removidos.
+    func remove(Array : value, vector : interval)
+    {
+        return _native.remove(value, interval)
+    }
+
+    # Remove todas as ocorrências de value no intervalo
+    # [from_position, until_position). Devolve a quantidade removida.
+    func remove(any : value, int : from_position, int : until_position)
+    {
+        return _native.remove(value, from_position, until_position)
+    }
+
+    # Remove todas as ocorrências de outro Array por igualdade estrutural,
+    # no intervalo [from_position, until_position).
+    func remove(Array : value, int : from_position, int : until_position)
+    {
+        return _native.remove(value, from_position, until_position)
+    }
+
+    # Remove e devolve o elemento na posição indicada.
+    func pop(int : position)
+    {
+        return _native.pop(position)
+    }
+
+    # Remove e devolve os elementos do intervalo [from_position, until_position).
+    func pop(int : from_position, int : until_position)
+    {
+        return _native.pop(from_position, until_position)
+    }
+
+    # Remove todos os elementos do Array.
+    func clear()
+    {
+        return _native.clear()
+    }
+
+    # Devolve o número de ocorrências de value no Array.
+    func count(any : value)
+    {
+        return _native.count(value)
+    }
+
+    # Conta ocorrências de outro Array por igualdade estrutural.
+    func count(Array : value)
+    {
+        return _native.count(value)
+    }
+
+    # Ordenação ascendente de int, float e string.
+    # Arrays de vector são ordenados lexicograficamente; cada vector
+    # interno deve ser homogéneo (int, float ou string) e os vectors
+    # não vazios do mesmo Array devem usar o mesmo tipo de elemento.
+    # Vectors vazios ficam primeiro; NaN fica depois dos restantes floats.
+    # bool, array e object não são ordenáveis nesta versão.
+    # Não aceita comparador Noki: o Runtime ainda não suporta callbacks
+    # Noki como valores passáveis para bibliotecas C++.
+    func sort()
+    {
+        return _native.sort()
+    }
+}
+
+# Cria e devolve um Array Noki vazio do tipo indicado.
+func create(string : type)
+{
+    return Array(type)
+}
+
+# Cria e devolve um Array Noki inicializado com os valores do vector.
+# Usa um nome distinto porque o Runtime actual não permite sobrecarga
+# de funções livres no mesmo módulo.
+func createFrom(string : type, vector : values)
+{
+    return Array(type, values)
+}

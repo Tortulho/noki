@@ -1,0 +1,9 @@
+moduleValue = 100
+
+func addTo(int: base, int: value) {
+    return base + value + moduleValue
+}
+
+func increment(mut int: value) {
+    value += 1
+}

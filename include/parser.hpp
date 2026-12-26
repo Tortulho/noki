@@ -38,10 +38,13 @@ class Parser {
         std::unique_ptr<ASTNode> parsePrimary();
         std::unique_ptr<ASTNode> parseFuncCall();
         std::unique_ptr<ASTNode> parseWhile();
+        std::unique_ptr<ASTNode> parseFor();
         std::unique_ptr<ASTNode> parseImport();
         std::unique_ptr<ASTNode> parseMemberAccess();
         std::unique_ptr<ASTNode> parseVector();
-        std::unique_ptr<ASTNode> parseFuncDecl();
+        std::unique_ptr<ASTNode> parseFuncDecl(
+            bool allowBaseInit = false
+        );
         std::unique_ptr<ASTNode> parseClassDecl();
 
         // Helpers

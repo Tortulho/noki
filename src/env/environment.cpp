@@ -6,6 +6,16 @@
 #include <stdexcept>
 #include <utility>
 
+Environment::~Environment()
+{
+    if (functionRegistry != nullptr)
+    {
+        for (const auto& entry : nokiFunctionIDs)
+            functionRegistry->unregisterFunction(entry.second);
+    }
+}
+
+
 RuntimeValue* Environment::findVar(const std::string& name)
 {
     auto ref = references.find(name);
@@ -178,12 +188,72 @@ const NokiFunction* Environment::findNokiFunction(const std::string& name) const
     return nullptr;
 }
 
+NokiFunctionID Environment::findNokiFunctionID(
+    const std::string& name
+) const noexcept
+{
+    auto it = nokiFunctions.find(name);
+
+    if (it != nokiFunctions.end())
+    {
+        auto id = nokiFunctionIDs.find(name);
+        return id == nokiFunctionIDs.end()
+            ? FunctionRegistry::INVALID_ID
+            : id->second;
+    }
+
+    return parent != nullptr
+        ? parent->findNokiFunctionID(name)
+        : FunctionRegistry::INVALID_ID;
+}
+
 void Environment::createNokiFunction(
     const std::string& name,
     std::unique_ptr<NokiFunction> function
 )
 {
-    nokiFunctions[name] = std::move(function);
+    if (function == nullptr)
+        throw std::runtime_error("Cannot register a null Noki function.");
+
+    if (functionRegistry == nullptr)
+        throw std::runtime_error(
+            "Environment has no Noki function registry."
+        );
+
+    NokiFunction* functionPointer = function.get();
+    const NokiFunctionID functionID =
+        functionRegistry->registerFunction(this, functionPointer);
+
+    auto [functionIt, functionInserted] =
+        nokiFunctions.try_emplace(name, std::move(function));
+
+    if (!functionInserted)
+    {
+        functionRegistry->unregisterFunction(functionID);
+        throw std::runtime_error(
+            "Noki function '" + name + "' already exists in this scope."
+        );
+    }
+
+    try
+    {
+        const auto [idIt, idInserted] =
+            nokiFunctionIDs.emplace(name, functionID);
+        (void)idIt;
+
+        if (!idInserted)
+        {
+            throw std::runtime_error(
+                "Noki function ID already exists for '" + name + "'."
+            );
+        }
+    }
+    catch (...)
+    {
+        nokiFunctions.erase(functionIt);
+        functionRegistry->unregisterFunction(functionID);
+        throw;
+    }
 }
 
 bool Environment::removeVar(

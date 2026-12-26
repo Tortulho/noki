@@ -1,0 +1,116 @@
+func add3(int: a, int: b, int: c) {
+    return a + b + c
+}
+
+func multiply(int: a, int: b) {
+    return a * b
+}
+
+func apply(func: callback, int: value) {
+    return callback(value, 2, 3)
+}
+
+say("REFERENCE WITHOUT EXECUTION")
+callback = ref(add3())
+say("created")
+say(callback(1, 2, 3))
+
+say("PARTIAL APPLICATION")
+addWithTen = ref(add3(10))
+say(addWithTen(20, 30))
+addWithTenAndFive = ref(addWithTen(5))
+say(addWithTenAndFive(7))
+
+say("FULLY BOUND DEFERRED CALL")
+deferred = ref(multiply(6, 7))
+say("before")
+say(deferred())
+
+say("BUILTIN REFERENCE")
+printer = ref(say("captured"))
+say("not executed yet")
+printer()
+printLater = ref(print())
+printLater("native")
+
+say("TYPED FUNCTION PARAMETER")
+say(apply(ref(add3()), 5))
+
+say("REFERENCE PASSED THROUGH VARIABLE")
+callbackCopy = callback
+say(callbackCopy(2, 3, 4))
+
+
+class CallbackHost {
+    func apply(func: callback, int: value) {
+        return callback(value, 2)
+    }
+}
+
+host = CallbackHost()
+say("TYPED FUNCTION METHOD PARAMETER")
+say(host.apply(ref(multiply()), 6))
+
+
+class CallbackBox {
+    func: callback
+
+    func init(func: cb) {
+        callback = cb
+    }
+
+    func apply(int: value) {
+        return callback(value, 2)
+    }
+}
+
+box = CallbackBox(ref(multiply()))
+say("TYPED FUNCTION FIELD")
+say(box.apply(6))
+
+say("IMMEDIATE REFERENCE CALL")
+say(ref(multiply(3))(4))
+say("FUNCTION FIELD CALL")
+say(box.callback(6, 2))
+
+say("FUNCTION VECTOR ELEMENT CALL")
+callbacks = [ref(multiply())]
+say(callbacks[0](6, 2))
+say("PARTIAL REFERENCE FROM FIELD")
+fieldPartial = ref(box.callback(6))
+say(fieldPartial(2))
+say("PARTIAL REFERENCE FROM VECTOR")
+vectorPartial = ref(callbacks[0](6))
+say(vectorPartial(2))
+
+func makeMultiplier(int: factor) {
+    return ref(multiply(factor))
+}
+
+say("REFERENCE RETURNED BY FUNCTION")
+returnedCallback = makeMultiplier(9)
+say(returnedCallback(4))
+
+func originalValue(int: value) {
+    return value + 100
+}
+
+func replacementValue(int: value) {
+    return value + 200
+}
+
+callbackRebound = ref(originalValue())
+func rebindCallback() {
+    callbackRebound = ref(replacementValue())
+    return 5
+}
+
+say("REFERENCE REBOUND DURING ARGUMENT EVALUATION")
+say(callbackRebound(rebindCallback()))
+say(callbackRebound(5))
+say("CLASS COPY PRESERVES FUNCTION REF")
+boxCopy = box
+say(boxCopy.callback(6, 2))
+say("VECTOR COPY PRESERVES FUNCTION REF")
+callbacksCopy = callbacks
+say(callbacksCopy[0](6, 2))

@@ -18,6 +18,7 @@ class Token {
             INVALID,
 
             IDENTIFIER,
+            THIS,
 
             EQUAL,
             PLUS,
@@ -50,6 +51,7 @@ class Token {
             ELIF,
             WHILE,
             FOR,
+            IN,
             UNTIL,
             LET,
             CONTINUE,
@@ -122,6 +124,7 @@ const KEYWORD KEYWORDS[] = {
     //{"string",      Token::TokenType::STRING    },
     //{"bool",        Token::TokenType::BOOL      },
     {"null",        Token::TokenType::null          },
+    {"this",        Token::TokenType::THIS          },
     {"return",      Token::TokenType::RETURN        },
     {"raise",       Token::TokenType::RAISE         },
     {"if",          Token::TokenType::IF            },
@@ -129,6 +132,7 @@ const KEYWORD KEYWORDS[] = {
     {"elif",        Token::TokenType::ELIF          },
     {"while",       Token::TokenType::WHILE         },
     {"for",         Token::TokenType::FOR           },
+    {"in",          Token::TokenType::IN            },
     {"until",       Token::TokenType::UNTIL         },
     {"let",         Token::TokenType::LET           },
     {"exit",        Token::TokenType::EXIT          },

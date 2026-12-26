@@ -24,11 +24,13 @@ public:
     FunctionParameter(
         std::string name,
         TypeNode type,
-        FunctionParameterMode mode
+        FunctionParameterMode mode,
+        std::string classTypeName = {}
     )
         : name(std::move(name)),
           type(type),
-          mode(mode)
+          mode(mode),
+          classTypeName(std::move(classTypeName))
     {}
 
     const std::string& getName() const noexcept
@@ -56,11 +58,19 @@ public:
         return mode == FunctionParameterMode::MUT;
     }
 
+    // Só tem significado quando getType() == TypeNode::CLASSTYPE:
+    // o nome da classe Noki declarada como tipo do parâmetro.
+    const std::string& getClassTypeName() const noexcept
+    {
+        return classTypeName;
+    }
+
 private:
 
     std::string name;
     TypeNode type;
     FunctionParameterMode mode;
+    std::string classTypeName;
 };
 
 class NokiFunction

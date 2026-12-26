@@ -1,2503 +1,1376 @@
 #include "time.hpp"
-#include "timeObject.hpp"
 
-#include "runtime.hpp"
-#include "runtimeobjectTypeInitializer.hpp"
 #include "libinitializer.hpp"
+#include "runtime.hpp"
+#include "runtimeobjectManager.hpp"
+#include "runtimeobjectTypeInitializer.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <ctime>
+#include <functional>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
+namespace nokitime
+{
+TimeObject::TimeObject(
+    RuntimeObjectManager* manager,
+    RuntimeObjectTypeID typeID,
+    INT timestampNs
+)
+    : RuntimeObject(manager, typeID),
+      value(timestampNs)
+{
+}
+
+INT TimeObject::getValue() const noexcept
+{
+    return value;
+}
+
+void TimeObject::setValue(INT timestampNs) noexcept
+{
+    value = timestampNs;
+}
+
+UnixTimeObject::UnixTimeObject(
+    RuntimeObjectManager* manager,
+    RuntimeObjectTypeID typeID,
+    INT timestampNs
+)
+    : TimeObject(manager, typeID, timestampNs)
+{
+}
+
+std::unique_ptr<RuntimeObject> UnixTimeObject::clone() const
+{
+    RuntimeObjectManager* manager = getObjectManager();
+
+    if (manager == nullptr)
+    {
+        return std::make_unique<UnixTimeObject>(
+            nullptr,
+            getTypeID(),
+            value
+        );
+    }
+
+    return manager->createObject<UnixTimeObject>(
+        getTypeID(),
+        value
+    );
+}
 
 namespace
 {
+    constexpr const char* TIME_TYPE_NAME = "time";
 
-    constexpr std::int64_t NS_PER_SEC  = 1'000'000'000LL;
-    constexpr std::int64_t NS_PER_MS   = 1'000'000LL;
-    constexpr std::int64_t NS_PER_MIN  = 60LL * NS_PER_SEC;
-    constexpr std::int64_t NS_PER_HOUR = 60LL * NS_PER_MIN;
-    constexpr std::int64_t NS_PER_DAY  = 24LL * NS_PER_HOUR;
+    constexpr INT NS_PER_MS = 1'000'000LL;
+    constexpr INT NS_PER_SEC = 1'000'000'000LL;
+    constexpr INT NS_PER_MIN = 60LL * NS_PER_SEC;
+    constexpr INT NS_PER_HOUR = 60LL * NS_PER_MIN;
+    constexpr INT NS_PER_DAY = 24LL * NS_PER_HOUR;
 
+    INT floorDiv(INT value, INT divisor)
+    {
+        INT quotient = value / divisor;
+        const INT remainder = value % divisor;
 
-    std::tm getLocalTime(
-        std::int64_t value
+        if (remainder != 0 && value < 0)
+            --quotient;
+
+        return quotient;
+    }
+
+    INT positiveMod(INT value, INT divisor)
+    {
+        INT remainder = value % divisor;
+
+        if (remainder < 0)
+            remainder += divisor;
+
+        return remainder;
+    }
+
+    INT checkedAdd(INT left, INT right, const char* operation)
+    {
+        if (right > 0 && left > std::numeric_limits<INT>::max() - right)
+        {
+            throw std::runtime_error(
+                std::string("time: overflow while ") + operation + "."
+            );
+        }
+
+        if (right < 0 && left < std::numeric_limits<INT>::min() - right)
+        {
+            throw std::runtime_error(
+                std::string("time: underflow while ") + operation + "."
+            );
+        }
+
+        return left + right;
+    }
+
+    INT checkedMultiply(INT value, INT factor, const char* operation)
+    {
+        if (value > 0 && value > std::numeric_limits<INT>::max() / factor)
+        {
+            throw std::runtime_error(
+                std::string("time: overflow while ") + operation + "."
+            );
+        }
+
+        if (value < 0 && value < std::numeric_limits<INT>::min() / factor)
+        {
+            throw std::runtime_error(
+                std::string("time: underflow while ") + operation + "."
+            );
+        }
+
+        return value * factor;
+    }
+
+    INT secondsToNanoseconds(
+        INT seconds,
+        INT fractionalNs = 0
     )
     {
-        const std::time_t timestamp =
-            static_cast<std::time_t>(
-                value / NS_PER_SEC
+        return checkedAdd(
+            checkedMultiply(seconds, NS_PER_SEC, "converting seconds"),
+            fractionalNs,
+            "converting seconds"
+        );
+    }
+
+    INT floatingToNanoseconds(
+        FLT value,
+        const char* name
+    )
+    {
+        if (!std::isfinite(value))
+        {
+            throw std::runtime_error(
+                std::string("time.") + name + "() expects a finite number."
+            );
+        }
+
+        const long double nanoseconds =
+            std::round(
+                static_cast<long double>(value) *
+                static_cast<long double>(NS_PER_SEC)
             );
 
+        if (
+            nanoseconds < static_cast<long double>(std::numeric_limits<INT>::min()) ||
+            nanoseconds > static_cast<long double>(std::numeric_limits<INT>::max())
+        )
+        {
+            throw std::runtime_error(
+                std::string("time.") + name + "() is outside the supported range."
+            );
+        }
+
+        return static_cast<INT>(nanoseconds);
+    }
+
+    std::time_t checkedTimeT(INT seconds)
+    {
+        const long double value = static_cast<long double>(seconds);
+        const long double minimum =
+            static_cast<long double>(std::numeric_limits<std::time_t>::lowest());
+        const long double maximum =
+            static_cast<long double>(std::numeric_limits<std::time_t>::max());
+
+        if (value < minimum || value > maximum)
+        {
+            throw std::runtime_error(
+                "time: timestamp is outside the platform calendar range."
+            );
+        }
+
+        return static_cast<std::time_t>(seconds);
+    }
+
+    std::tm localTimeFromSeconds(std::time_t timestamp)
+    {
         std::tm result{};
 
 #if defined(_WIN32)
-
-        if (
-            localtime_s(
-                &result,
-                &timestamp
-            ) != 0
-        )
+        if (localtime_s(&result, &timestamp) != 0)
         {
             throw std::runtime_error(
-                "Failed to convert time."
+                "time: failed to convert the timestamp to local time."
             );
         }
-
 #else
-
-        if (
-            localtime_r(
-                &timestamp,
-                &result
-            ) == nullptr
-        )
+        if (localtime_r(&timestamp, &result) == nullptr)
         {
             throw std::runtime_error(
-                "Failed to convert time."
+                "time: failed to convert the timestamp to local time."
             );
         }
-
 #endif
 
         return result;
     }
 
-
-    std::int64_t getSubsecond(
-        std::int64_t value
-    )
+    std::tm getLocalTime(INT timestampNs)
     {
-        std::int64_t result =
-            value % NS_PER_SEC;
-
-        if (result < 0)
-            result += NS_PER_SEC;
-
-        return result;
+        const INT wholeSeconds = floorDiv(timestampNs, NS_PER_SEC);
+        return localTimeFromSeconds(checkedTimeT(wholeSeconds));
     }
 
+    INT getSubsecondNs(INT timestampNs)
+    {
+        return positiveMod(timestampNs, NS_PER_SEC);
+    }
 
-    void checkRange(
-        std::int64_t value,
-        std::int64_t min,
-        std::int64_t max,
-        const char* name
+    const TimeObject* getTimeObject(const RuntimeValue& value)
+    {
+        if (!value.isObject())
+            return nullptr;
+
+        return dynamic_cast<const TimeObject*>(value.getObject());
+    }
+
+    TimeObject* getTimeObject(RuntimeValue* value)
+    {
+        if (value == nullptr || !value->isObject())
+            return nullptr;
+
+        return dynamic_cast<TimeObject*>(value->getObject());
+    }
+
+    const TimeObject& requireTimeObject(
+        const VEC<RuntimeValue>& args,
+        const char* method
     )
     {
-        if (
-            value < min ||
-            value > max
-        )
+        if (args.size() != 1)
         {
             throw std::runtime_error(
-                std::string(name) +
-                " is out of range."
+                std::string("time.") + method + "() expects no arguments."
             );
         }
+
+        const TimeObject* object = getTimeObject(args[0]);
+
+        if (object == nullptr)
+        {
+            throw std::runtime_error(
+                std::string("time.") + method + "() expects a time object."
+            );
+        }
+
+        return *object;
     }
 
+    TimeObject& requireMutableTimeObject(
+        VEC<RuntimeValue*>& args,
+        const char* method,
+        std::size_t expectedSize = 2
+    )
+    {
+        if (args.size() != expectedSize)
+        {
+            throw std::runtime_error(
+                std::string("time.") + method + "() received an invalid number of arguments."
+            );
+        }
 
-    TimeObject* getTimeObject(
-        RuntimeValue* value
+        TimeObject* object = getTimeObject(args[0]);
+
+        if (object == nullptr)
+        {
+            throw std::runtime_error(
+                std::string("time.") + method + "() receiver is not a time object."
+            );
+        }
+
+        return *object;
+    }
+
+    INT requireInteger(
+        const RuntimeValue* value,
+        const char* method
+    )
+    {
+        if (value == nullptr || !value->is<INT>())
+        {
+            throw std::runtime_error(
+                std::string("time.") + method + "() expects an integer."
+            );
+        }
+
+        return value->get<INT>();
+    }
+
+    FLT requireNumber(
+        const RuntimeValue* value,
+        const char* method
     )
     {
         if (value == nullptr)
-            return nullptr;
-
-        if (!value->isObject())
-            return nullptr;
-
-        return dynamic_cast<TimeObject*>(
-            value->getObject()
-        );
-    }
-
-
-    void setCalendar(
-        TimeObject& time,
-        std::int64_t year,
-        std::int64_t month,
-        std::int64_t day,
-        std::int64_t hour,
-        std::int64_t min,
-        std::int64_t sec,
-        std::int64_t ms,
-        std::int64_t ns
-    )
-    {
-        checkRange(
-            month,
-            1,
-            12,
-            "month"
-        );
-
-        checkRange(
-            day,
-            1,
-            31,
-            "day"
-        );
-
-        checkRange(
-            hour,
-            0,
-            23,
-            "hour"
-        );
-
-        checkRange(
-            min,
-            0,
-            59,
-            "min"
-        );
-
-        checkRange(
-            sec,
-            0,
-            59,
-            "sec"
-        );
-
-        checkRange(
-            ms,
-            0,
-            999,
-            "ms"
-        );
-
-        checkRange(
-            ns,
-            0,
-            999999,
-            "ns"
-        );
-
-        std::tm tmValue{};
-
-        tmValue.tm_year =
-            static_cast<int>(
-                year - 1900
-            );
-
-        tmValue.tm_mon =
-            static_cast<int>(
-                month - 1
-            );
-
-        tmValue.tm_mday =
-            static_cast<int>(day);
-
-        tmValue.tm_hour =
-            static_cast<int>(hour);
-
-        tmValue.tm_min =
-            static_cast<int>(min);
-
-        tmValue.tm_sec =
-            static_cast<int>(sec);
-
-        tmValue.tm_isdst = -1;
-
-        const std::time_t timestamp =
-            std::mktime(
-                &tmValue
-            );
-
-        if (
-            timestamp ==
-            static_cast<std::time_t>(-1)
-        )
         {
             throw std::runtime_error(
-                "Failed to construct time."
+                std::string("time.") + method + "() received a null argument."
             );
         }
 
-        time.setValue(
-            static_cast<std::int64_t>(
-                timestamp
-            ) * NS_PER_SEC +
-            ms * NS_PER_MS +
-            ns
+        if (value->is<INT>())
+            return static_cast<FLT>(value->get<INT>());
+
+        if (value->is<FLT>())
+            return value->get<FLT>();
+
+        throw std::runtime_error(
+            std::string("time.") + method + "() expects an integer or float."
         );
     }
 
-}
-
-
-class TimeLibraryInitializer final
-    : public LibraryInitializer,
-      public RuntimeObjectTypeInitializer
-{
-
-public:
-
-    explicit TimeLibraryInitializer(
-        RuntimeObjectManager& manager
-    )
-        : RuntimeObjectTypeInitializer(
-            manager,
-            "time"
-        )
+    RuntimeValue createTimeValue(INT timestampNs)
     {
         RuntimeObjectType* type =
-            getType();
+            runtime.objects.findType(TIME_TYPE_NAME);
 
         if (type == nullptr)
         {
             throw std::runtime_error(
-                "Failed to initialize time type."
+                "time: type is not initialized. Import the time library first."
             );
         }
 
-
-        type->registerMethod(
-            "getyear",
-            BuiltinEntry{
-                static_cast<BuiltinMutFunc>(
-                    nokitime::getyear
-                )
-            }
+        auto object = runtime.objects.createObject<UnixTimeObject>(
+            type->getID(),
+            timestampNs
         );
 
-        type->registerMethod(
-            "getmonth",
-            BuiltinEntry{
-                static_cast<BuiltinMutFunc>(
-                    nokitime::getmonth
-                )
-            }
-        );
+        return RuntimeValue::fromObject(std::move(object));
+    }
 
-        type->registerMethod(
-            "getday",
-            BuiltinEntry{
-                static_cast<BuiltinMutFunc>(
-                    nokitime::getday
-                )
-            }
-        );
+    bool sameCalendarFields(const std::tm& left, const std::tm& right)
+    {
+        return left.tm_year == right.tm_year &&
+               left.tm_mon == right.tm_mon &&
+               left.tm_mday == right.tm_mday &&
+               left.tm_hour == right.tm_hour &&
+               left.tm_min == right.tm_min &&
+               left.tm_sec == right.tm_sec;
+    }
 
-        type->registerMethod(
-            "gethour",
-            BuiltinEntry{
-                static_cast<BuiltinMutFunc>(
-                    nokitime::gethour
-                )
-            }
-        );
+    INT calendarToTimestampNs(
+        std::tm calendar,
+        INT fractionalNs,
+        BOOL requireExact
+    )
+    {
+        const std::tm requested = calendar;
+        calendar.tm_isdst = -1;
 
-        type->registerMethod(
-            "getmin",
-            BuiltinEntry{
-                static_cast<BuiltinMutFunc>(
-                    nokitime::getmin
-                )
-            }
-        );
+        const std::time_t timestamp = std::mktime(&calendar);
+        const std::tm normalized = localTimeFromSeconds(timestamp);
 
-        type->registerMethod(
-            "getsec",
-            BuiltinEntry{
-                static_cast<BuiltinMutFunc>(
-                    nokitime::getsec
-                )
-            }
-        );
+        if (requireExact && !sameCalendarFields(requested, normalized))
+        {
+            throw std::runtime_error(
+                "time: the supplied local calendar date or time does not exist."
+            );
+        }
 
-        type->registerMethod(
-            "getms",
-            BuiltinEntry{
-                static_cast<BuiltinMutFunc>(
-                    nokitime::getms
-                )
-            }
-        );
+        const INT seconds = static_cast<INT>(timestamp);
+        return secondsToNanoseconds(seconds, fractionalNs);
+    }
 
-        type->registerMethod(
-            "getns",
-            BuiltinEntry{
-                static_cast<BuiltinMutFunc>(
-                    nokitime::getns
-                )
-            }
-        );
+    INT calendarToTimestampNs(
+        INT year,
+        INT month,
+        INT day,
+        INT hour,
+        INT minute,
+        INT second,
+        INT millisecond,
+        INT nanosecond
+    )
+    {
+        if (month < 1 || month > 12)
+            throw std::runtime_error("time.create() month must be between 1 and 12.");
+        if (day < 1 || day > 31)
+            throw std::runtime_error("time.create() day must be between 1 and 31.");
+        if (hour < 0 || hour > 23)
+            throw std::runtime_error("time.create() hour must be between 0 and 23.");
+        if (minute < 0 || minute > 59)
+            throw std::runtime_error("time.create() minute must be between 0 and 59.");
+        if (second < 0 || second > 59)
+            throw std::runtime_error("time.create() second must be between 0 and 59.");
+        if (millisecond < 0 || millisecond > 999)
+            throw std::runtime_error("time.create() millisecond must be between 0 and 999.");
+        if (nanosecond < 0 || nanosecond > 999999)
+            throw std::runtime_error("time.create() nanosecond must be between 0 and 999999.");
+        if (
+            year < static_cast<INT>(std::numeric_limits<int>::lowest()) + 1900LL ||
+            year > static_cast<INT>(std::numeric_limits<int>::max()) + 1900LL
+        )
+        {
+            throw std::runtime_error("time.create() year is outside the supported range.");
+        }
 
+        std::tm calendar{};
+        calendar.tm_year = static_cast<int>(year - 1900);
+        calendar.tm_mon = static_cast<int>(month - 1);
+        calendar.tm_mday = static_cast<int>(day);
+        calendar.tm_hour = static_cast<int>(hour);
+        calendar.tm_min = static_cast<int>(minute);
+        calendar.tm_sec = static_cast<int>(second);
+        calendar.tm_isdst = -1;
 
-        type->registerMethod(
-            "set",
-            BuiltinEntry{
-                static_cast<BuiltinMutFunc>(
-                    static_cast<
-                        RuntimeValue (*)(
-                            std::vector<RuntimeValue*>&
-                        )
-                    >(nokitime::set)
-                )
-            }
-        );
+        const INT fractionalNs =
+            millisecond * NS_PER_MS + nanosecond;
 
-
-        type->registerMethod(
-            "setin_ns",
-            BuiltinEntry{
-                static_cast<BuiltinMutFunc>(
-                    nokitime::setin_ns
-                )
-            }
-        );
-
-        type->registerMethod(
-            "setin_ms",
-            BuiltinEntry{
-                static_cast<BuiltinMutFunc>(
-                    nokitime::setin_ms
-                )
-            }
-        );
-
-        type->registerMethod(
-            "setin_sec",
-            BuiltinEntry{
-                static_cast<BuiltinMutFunc>(
-                    nokitime::setin_sec
-                )
-            }
-        );
-
-        type->registerMethod(
-            "setin_min",
-            BuiltinEntry{
-                static_cast<BuiltinMutFunc>(
-                    nokitime::setin_min
-                )
-            }
-        );
-
-        type->registerMethod(
-            "setin_hour",
-            BuiltinEntry{
-                static_cast<BuiltinMutFunc>(
-                    nokitime::setin_hour
-                )
-            }
-        );
-
-        type->registerMethod(
-            "setin_day",
-            BuiltinEntry{
-                static_cast<BuiltinMutFunc>(
-                    nokitime::setin_day
-                )
-            }
-        );
-
-        type->registerMethod(
-            "setin_month",
-            BuiltinEntry{
-                static_cast<BuiltinMutFunc>(
-                    nokitime::setin_month
-                )
-            }
-        );
-
-
-        type->registerMethod(
-            "addin_ns",
-            BuiltinEntry{
-                static_cast<BuiltinMutFunc>(
-                    nokitime::addin_ns
-                )
-            }
-        );
-
-        type->registerMethod(
-            "addin_ms",
-            BuiltinEntry{
-                static_cast<BuiltinMutFunc>(
-                    nokitime::addin_ms
-                )
-            }
-        );
-
-        type->registerMethod(
-            "addin_sec",
-            BuiltinEntry{
-                static_cast<BuiltinMutFunc>(
-                    nokitime::addin_sec
-                )
-            }
-        );
-
-        type->registerMethod(
-            "addin_min",
-            BuiltinEntry{
-                static_cast<BuiltinMutFunc>(
-                    nokitime::addin_min
-                )
-            }
-        );
-
-        type->registerMethod(
-            "addin_hour",
-            BuiltinEntry{
-                static_cast<BuiltinMutFunc>(
-                    nokitime::addin_hour
-                )
-            }
-        );
-
-        type->registerMethod(
-            "addin_day",
-            BuiltinEntry{
-                static_cast<BuiltinMutFunc>(
-                    nokitime::addin_day
-                )
-            }
-        );
-
-        type->registerMethod(
-            "addin_month",
-            BuiltinEntry{
-                static_cast<BuiltinMutFunc>(
-                    nokitime::addin_month
-                )
-            }
-        );
-
-        type->registerMethod(
-            "addin_year",
-            BuiltinEntry{
-                static_cast<BuiltinMutFunc>(
-                    nokitime::addin_year
-                )
-            }
-        );
-
-
-        type->registerMethod(
-            "formated",
-            BuiltinEntry{
-                static_cast<BuiltinMutFunc>(
-                    nokitime::formated
-                )
-            }
+        return calendarToTimestampNs(
+            calendar,
+            fractionalNs,
+            true
         );
     }
-};
 
+    void replaceCalendar(
+        TimeObject& object,
+        const std::function<void(std::tm&)>& update,
+        BOOL requireExact = true
+    )
+    {
+        std::tm calendar = getLocalTime(object.getValue());
+        const INT fractionalNs = getSubsecondNs(object.getValue());
+
+        update(calendar);
+
+        object.setValue(
+            calendarToTimestampNs(
+                calendar,
+                fractionalNs,
+                requireExact
+            )
+        );
+    }
+
+    INT daysInMonth(INT year, INT month)
+    {
+        static constexpr INT days[] =
+        {
+            31, 28, 31, 30, 31, 30,
+            31, 31, 30, 31, 30, 31
+        };
+
+        if (month < 1 || month > 12)
+            throw std::runtime_error("time: month is outside the valid range.");
+
+        const BOOL leapYear =
+            (year % 4 == 0 && year % 100 != 0) ||
+            (year % 400 == 0);
+
+        if (month == 2 && leapYear)
+            return 29;
+
+        return days[month - 1];
+    }
+
+    void setCalendarDay(TimeObject& object, INT day)
+    {
+        if (day < 1 || day > 31)
+            throw std::runtime_error("time.setRelativeday() day must be between 1 and 31.");
+
+        replaceCalendar(
+            object,
+            [day](std::tm& calendar)
+            {
+                calendar.tm_mday = static_cast<int>(day);
+            },
+            true
+        );
+    }
+
+    void setCalendarMonth(TimeObject& object, INT month)
+    {
+        if (month < 1 || month > 12)
+            throw std::runtime_error("time.setRelativemonth() month must be between 1 and 12.");
+
+        replaceCalendar(
+            object,
+            [month](std::tm& calendar)
+            {
+                const INT year = static_cast<INT>(calendar.tm_year) + 1900;
+                const INT day = static_cast<INT>(calendar.tm_mday);
+                calendar.tm_mon = static_cast<int>(month - 1);
+                calendar.tm_mday = static_cast<int>(
+                    std::min(day, daysInMonth(year, month))
+                );
+            },
+            true
+        );
+    }
+
+    void setCalendarYear(TimeObject& object, INT year)
+    {
+        if (
+            year < static_cast<INT>(std::numeric_limits<int>::lowest()) + 1900LL ||
+            year > static_cast<INT>(std::numeric_limits<int>::max()) + 1900LL
+        )
+        {
+            throw std::runtime_error("time.setRelativeyear() year is outside the supported range.");
+        }
+
+        replaceCalendar(
+            object,
+            [year](std::tm& calendar)
+            {
+                const INT month = static_cast<INT>(calendar.tm_mon) + 1;
+                const INT day = static_cast<INT>(calendar.tm_mday);
+                calendar.tm_year = static_cast<int>(year - 1900);
+                calendar.tm_mday = static_cast<int>(
+                    std::min(day, daysInMonth(year, month))
+                );
+            },
+            true
+        );
+    }
+
+    template<typename Accessor>
+    RuntimeValue readTime(
+        const VEC<RuntimeValue>& args,
+        const char* method,
+        Accessor accessor
+    )
+    {
+        const TimeObject& object = requireTimeObject(args, method);
+        return RuntimeValue(accessor(object));
+    }
+
+    template<typename Mutator>
+    RuntimeValue mutateTime(
+        VEC<RuntimeValue*>& args,
+        const char* method,
+        Mutator mutator
+    )
+    {
+        TimeObject& object = requireMutableTimeObject(args, method);
+        const INT value = requireInteger(args[1], method);
+        mutator(object, value);
+        return RuntimeValue(nullptr);
+    }
+
+    template<typename Mutator>
+    RuntimeValue addToTime(
+        VEC<RuntimeValue*>& args,
+        const char* method,
+        Mutator mutator
+    )
+    {
+        TimeObject& object = requireMutableTimeObject(args, method);
+        const INT value = requireInteger(args[1], method);
+        mutator(object, value);
+        return RuntimeValue(nullptr);
+    }
+
+    void addAbsolute(TimeObject& object, INT value, INT factor, const char* method)
+    {
+        const INT delta = checkedMultiply(value, factor, method);
+        object.setValue(checkedAdd(object.getValue(), delta, method));
+    }
+
+    void addCalendar(
+        TimeObject& object,
+        INT value,
+        const char* field
+    )
+    {
+        replaceCalendar(
+            object,
+            [value, field](std::tm& calendar)
+            {
+                if (std::string(field) == "day")
+                {
+                    const INT result =
+                        static_cast<INT>(calendar.tm_mday) + value;
+                    if (result < std::numeric_limits<int>::lowest() ||
+                        result > std::numeric_limits<int>::max())
+                    {
+                        throw std::runtime_error("time: calendar day increment is out of range.");
+                    }
+                    calendar.tm_mday = static_cast<int>(result);
+                }
+                else if (std::string(field) == "month")
+                {
+                    const INT result =
+                        static_cast<INT>(calendar.tm_mon) + value;
+                    if (result < std::numeric_limits<int>::lowest() ||
+                        result > std::numeric_limits<int>::max())
+                    {
+                        throw std::runtime_error("time: calendar month increment is out of range.");
+                    }
+                    calendar.tm_mon = static_cast<int>(result);
+                }
+                else
+                {
+                    const INT result =
+                        static_cast<INT>(calendar.tm_year) + value;
+                    if (result < std::numeric_limits<int>::lowest() ||
+                        result > std::numeric_limits<int>::max())
+                    {
+                        throw std::runtime_error("time: calendar year increment is out of range.");
+                    }
+                    calendar.tm_year = static_cast<int>(result);
+                }
+            },
+            false
+        );
+    }
+
+    RuntimeValue setInNsCompatibility(VEC<RuntimeValue*>& args)
+    {
+        TimeObject& object = requireMutableTimeObject(args, "setin_ns");
+        const INT value = requireInteger(args[1], "setin_ns");
+        if (value < 0 || value >= NS_PER_SEC)
+        {
+            throw std::runtime_error(
+                "time.setin_ns() nanoseconds must be between 0 and 999999999."
+            );
+        }
+
+        const INT timestamp = object.getValue();
+        const INT subsecond = getSubsecondNs(timestamp);
+        object.setValue(timestamp - subsecond + value);
+        return RuntimeValue(nullptr);
+    }
+
+    INT currentTimestampNs()
+    {
+        const auto now = std::chrono::system_clock::now();
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+            now.time_since_epoch()
+        ).count();
+    }
+
+    std::tm currentLocalTime()
+    {
+        return getLocalTime(currentTimestampNs());
+    }
+
+    RuntimeValue createFromCalendarVector(const RuntimeValue_Vector& vector)
+    {
+        if (vector.size() != 8)
+        {
+            throw std::runtime_error(
+                "time.create() calendar vector must contain 8 integers: "
+                "year, month, day, hour, min, sec, ms, ns."
+            );
+        }
+
+        INT values[8]{};
+
+        for (std::size_t index = 0; index < 8; ++index)
+        {
+            if (!vector.at(static_cast<INT>(index)).is<INT>())
+            {
+                throw std::runtime_error(
+                    "time.create() calendar vector values must be integers."
+                );
+            }
+
+            values[index] = vector.at(static_cast<INT>(index)).get<INT>();
+        }
+
+        return createTimeValue(
+            calendarToTimestampNs(
+                values[0], values[1], values[2], values[3],
+                values[4], values[5], values[6], values[7]
+            )
+        );
+    }
+
+    class TimeLibraryInitializer final
+        : public LibraryInitializer,
+          public RuntimeObjectTypeInitializer
+    {
+    public:
+        explicit TimeLibraryInitializer(RuntimeObjectManager& manager)
+            : RuntimeObjectTypeInitializer(manager, TIME_TYPE_NAME)
+        {
+            RuntimeObjectType* type = getType();
+
+            if (type == nullptr)
+            {
+                throw std::runtime_error(
+                    "time: failed to register the native Time type."
+                );
+            }
+
+            struct ReadMethod
+            {
+                const char* name;
+                BuiltinFunc function;
+            };
+
+            const ReadMethod readMethods[] =
+            {
+                {"getyear", nokitime::getyear},
+                {"getmonth", nokitime::getmonth},
+                {"getday", nokitime::getday},
+                {"gethour", nokitime::gethour},
+                {"getmin", nokitime::getmin},
+                {"getmin_float", nokitime::getmin_float},
+                {"getsec", nokitime::getsec},
+                {"getsec_float", nokitime::getsec_float},
+                {"getms", nokitime::getms},
+                {"getns", nokitime::getns},
+                {"getRelativeyear", nokitime::getRelativeyear},
+                {"getRelativemonth", nokitime::getRelativemonth},
+                {"getRelativeday", nokitime::getRelativeday},
+                {"getRelativehour", nokitime::getRelativehour},
+                {"getRelativemin", nokitime::getRelativemin},
+                {"getRelativesec", nokitime::getRelativesec},
+                {"getRelativems", nokitime::getRelativems},
+                {"getRelativens", nokitime::getRelativens},
+                {"formatted", nokitime::formatted},
+                {"formated", nokitime::formatted}
+            };
+
+            for (const ReadMethod& method : readMethods)
+            {
+                type->registerMethod(
+                    method.name,
+                    BuiltinEntry{method.function}
+                );
+            }
+
+            struct MutableMethod
+            {
+                const char* name;
+                BuiltinMutFunc function;
+            };
+
+            const MutableMethod mutableMethods[] =
+            {
+                {"set", nokitime::set},
+                {"setns", nokitime::setns},
+                {"setms", nokitime::setms},
+                {"setsec", nokitime::setsec},
+                {"setsec_float", nokitime::setsec_float},
+                {"setmin", nokitime::setmin},
+                {"setmin_float", nokitime::setmin_float},
+                {"setRelativeyear", nokitime::setRelativeyear},
+                {"setRelativemonth", nokitime::setRelativemonth},
+                {"setRelativeday", nokitime::setRelativeday},
+                {"setRelativehour", nokitime::setRelativehour},
+                {"setRelativemin", nokitime::setRelativemin},
+                {"setRelativesec", nokitime::setRelativesec},
+                {"setRelativems", nokitime::setRelativems},
+                {"setRelativens", nokitime::setRelativens},
+                {"addns", nokitime::addns},
+                {"addms", nokitime::addms},
+                {"addsec", nokitime::addsec},
+                {"addmin", nokitime::addmin},
+                {"addhour", nokitime::addhour},
+                {"addday", nokitime::addday},
+                {"addmonth", nokitime::addmonth},
+                {"addyear", nokitime::addyear},
+                // Compatibilidade com os nomes da API anterior.
+                {"setin_ns", setInNsCompatibility},
+                {"setin_ms", nokitime::setRelativems},
+                {"setin_sec", nokitime::setRelativesec},
+                {"setin_min", nokitime::setRelativemin},
+                {"setin_hour", nokitime::setRelativehour},
+                {"setin_day", nokitime::setRelativeday},
+                {"setin_month", nokitime::setRelativemonth},
+                {"addin_ns", nokitime::addns},
+                {"addin_ms", nokitime::addms},
+                {"addin_sec", nokitime::addsec},
+                {"addin_min", nokitime::addmin},
+                {"addin_hour", nokitime::addhour},
+                {"addin_day", nokitime::addday},
+                {"addin_month", nokitime::addmonth},
+                {"addin_year", nokitime::addyear}
+            };
+
+            for (const MutableMethod& method : mutableMethods)
+            {
+                type->registerMethod(
+                    method.name,
+                    BuiltinEntry{method.function}
+                );
+            }
+        }
+    };
+}
+}
 
 namespace nokitime
 {
-
-    std::unique_ptr<LibraryInitializer>
-    createInitializer(
+    std::unique_ptr<LibraryInitializer> createInitializer(
         RuntimeObjectManager& manager
     )
     {
-        return std::make_unique<
-            TimeLibraryInitializer
-        >(
-            manager
-        );
+        return std::make_unique<TimeLibraryInitializer>(manager);
     }
 
-
-    RuntimeValue now(
-        const std::vector<RuntimeValue>& args
-    )
+    RuntimeValue now(const VEC<RuntimeValue>& args)
     {
         if (!args.empty())
         {
-            throw std::runtime_error(
-                "time.now() expects no arguments."
-            );
+            throw std::runtime_error("time.now() expects no arguments.");
         }
 
-        const auto current =
-            std::chrono::system_clock::now();
-
-        const auto duration =
-            current.time_since_epoch();
-
-        const std::int64_t value =
-            std::chrono::duration_cast<
-                std::chrono::nanoseconds
-            >(
-                duration
-            ).count();
-
-        RuntimeObjectType* type =
-            runtime.objects.findType(
-                "time"
-            );
-
-        if (type == nullptr)
-        {
-            throw std::runtime_error(
-                "time type is not initialized."
-            );
-        }
-
-        auto object =
-            runtime.objects.createObject<
-                TimeObject
-            >(
-                type->getID(),
-                value
-            );
-
-        return RuntimeValue::fromObject(
-            std::move(object)
-        );
+        return createTimeValue(currentTimestampNs());
     }
 
-
-    RuntimeValue getrealtimeyear(
-        const std::vector<RuntimeValue>& args
-    )
+    RuntimeValue create(const VEC<RuntimeValue>& args)
     {
-        if (!args.empty())
-        {
-            throw std::runtime_error(
-                "time.getrealtimeyear() expects no arguments."
-            );
-        }
+        if (args.empty())
+            return createTimeValue(0);
 
-        const auto current =
-            std::chrono::system_clock::now();
-
-        const auto duration =
-            current.time_since_epoch();
-
-        const std::int64_t value =
-            std::chrono::duration_cast<
-                std::chrono::nanoseconds
-            >(
-                duration
-            ).count();
-
-        const std::tm tmValue =
-            getLocalTime(value);
-
-        return RuntimeValue(
-            static_cast<std::int64_t>(
-                tmValue.tm_year + 1900
-            )
-        );
-    }
-
-
-    RuntimeValue getrealtimemonth(
-        const std::vector<RuntimeValue>& args
-    )
-    {
-        if (!args.empty())
-        {
-            throw std::runtime_error(
-                "time.getrealtimemonth() expects no arguments."
-            );
-        }
-
-        const auto current =
-            std::chrono::system_clock::now();
-
-        const auto duration =
-            current.time_since_epoch();
-
-        const std::int64_t value =
-            std::chrono::duration_cast<
-                std::chrono::nanoseconds
-            >(
-                duration
-            ).count();
-
-        const std::tm tmValue =
-            getLocalTime(value);
-
-        return RuntimeValue(
-            static_cast<std::int64_t>(
-                tmValue.tm_mon + 1
-            )
-        );
-    }
-
-
-    RuntimeValue getrealtimeday(
-        const std::vector<RuntimeValue>& args
-    )
-    {
-        if (!args.empty())
-        {
-            throw std::runtime_error(
-                "time.getrealtimeday() expects no arguments."
-            );
-        }
-
-        const auto current =
-            std::chrono::system_clock::now();
-
-        const auto duration =
-            current.time_since_epoch();
-
-        const std::int64_t value =
-            std::chrono::duration_cast<
-                std::chrono::nanoseconds
-            >(
-                duration
-            ).count();
-
-        const std::tm tmValue =
-            getLocalTime(value);
-
-        return RuntimeValue(
-            static_cast<std::int64_t>(
-                tmValue.tm_mday
-            )
-        );
-    }
-
-
-    RuntimeValue getrealtimemin(
-        const std::vector<RuntimeValue>& args
-    )
-    {
-        if (!args.empty())
-        {
-            throw std::runtime_error(
-                "time.getrealtimemin() expects no arguments."
-            );
-        }
-
-        const auto current =
-            std::chrono::system_clock::now();
-
-        const auto duration =
-            current.time_since_epoch();
-
-        const std::int64_t value =
-            std::chrono::duration_cast<
-                std::chrono::nanoseconds
-            >(
-                duration
-            ).count();
-
-        const std::tm tmValue =
-            getLocalTime(value);
-
-        return RuntimeValue(
-            static_cast<std::int64_t>(
-                tmValue.tm_min
-            )
-        );
-    }
-
-
-    RuntimeValue getrealtimesec(
-        const std::vector<RuntimeValue>& args
-    )
-    {
-        if (!args.empty())
-        {
-            throw std::runtime_error(
-                "time.getrealtimesec() expects no arguments."
-            );
-        }
-
-        const auto current =
-            std::chrono::system_clock::now();
-
-        const auto duration =
-            current.time_since_epoch();
-
-        const std::int64_t value =
-            std::chrono::duration_cast<
-                std::chrono::nanoseconds
-            >(
-                duration
-            ).count();
-
-        const std::tm tmValue =
-            getLocalTime(value);
-
-        return RuntimeValue(
-            static_cast<std::int64_t>(
-                tmValue.tm_sec
-            )
-        );
-    }
-
-
-    RuntimeValue getyear(
-        std::vector<RuntimeValue*>& args
-    )
-    {
-        if (args.size() != 1)
-        {
-            throw std::runtime_error(
-                "time.getyear() expects no arguments."
-            );
-        }
-
-        TimeObject* time =
-            getTimeObject(args[0]);
-
-        if (time == nullptr)
-        {
-            throw std::runtime_error(
-                "time.getyear() receiver is not a time object."
-            );
-        }
-
-        const std::tm tmValue =
-            getLocalTime(
-                time->getValue()
-            );
-
-        return RuntimeValue(
-            static_cast<std::int64_t>(
-                tmValue.tm_year + 1900
-            )
-        );
-    }
-
-
-    RuntimeValue getmonth(
-        std::vector<RuntimeValue*>& args
-    )
-    {
-        if (args.size() != 1)
-        {
-            throw std::runtime_error(
-                "time.getmonth() expects no arguments."
-            );
-        }
-
-        TimeObject* time =
-            getTimeObject(args[0]);
-
-        if (time == nullptr)
-        {
-            throw std::runtime_error(
-                "time.getmonth() receiver is not a time object."
-            );
-        }
-
-        const std::tm tmValue =
-            getLocalTime(
-                time->getValue()
-            );
-
-        return RuntimeValue(
-            static_cast<std::int64_t>(
-                tmValue.tm_mon + 1
-            )
-        );
-    }
-
-
-    RuntimeValue getday(
-        std::vector<RuntimeValue*>& args
-    )
-    {
-        if (args.size() != 1)
-        {
-            throw std::runtime_error(
-                "time.getday() expects no arguments."
-            );
-        }
-
-        TimeObject* time =
-            getTimeObject(args[0]);
-
-        if (time == nullptr)
-        {
-            throw std::runtime_error(
-                "time.getday() receiver is not a time object."
-            );
-        }
-
-        const std::tm tmValue =
-            getLocalTime(
-                time->getValue()
-            );
-
-        return RuntimeValue(
-            static_cast<std::int64_t>(
-                tmValue.tm_mday
-            )
-        );
-    }
-
-
-    RuntimeValue gethour(
-        std::vector<RuntimeValue*>& args
-    )
-    {
-        if (args.size() != 1)
-        {
-            throw std::runtime_error(
-                "time.gethour() expects no arguments."
-            );
-        }
-
-        TimeObject* time =
-            getTimeObject(args[0]);
-
-        if (time == nullptr)
-        {
-            throw std::runtime_error(
-                "time.gethour() receiver is not a time object."
-            );
-        }
-
-        const std::tm tmValue =
-            getLocalTime(
-                time->getValue()
-            );
-
-        return RuntimeValue(
-            static_cast<std::int64_t>(
-                tmValue.tm_hour
-            )
-        );
-    }
-
-
-    RuntimeValue getmin(
-        std::vector<RuntimeValue*>& args
-    )
-    {
-        if (args.size() != 1)
-        {
-            throw std::runtime_error(
-                "time.getmin() expects no arguments."
-            );
-        }
-
-        TimeObject* time =
-            getTimeObject(args[0]);
-
-        if (time == nullptr)
-        {
-            throw std::runtime_error(
-                "time.getmin() receiver is not a time object."
-            );
-        }
-
-        const std::tm tmValue =
-            getLocalTime(
-                time->getValue()
-            );
-
-        return RuntimeValue(
-            static_cast<std::int64_t>(
-                tmValue.tm_min
-            )
-        );
-    }
-
-
-    RuntimeValue getsec(
-        std::vector<RuntimeValue*>& args
-    )
-    {
-        if (args.size() != 1)
-        {
-            throw std::runtime_error(
-                "time.getsec() expects no arguments."
-            );
-        }
-
-        TimeObject* time =
-            getTimeObject(args[0]);
-
-        if (time == nullptr)
-        {
-            throw std::runtime_error(
-                "time.getsec() receiver is not a time object."
-            );
-        }
-
-        const std::tm tmValue =
-            getLocalTime(
-                time->getValue()
-            );
-
-        return RuntimeValue(
-            static_cast<std::int64_t>(
-                tmValue.tm_sec
-            )
-        );
-    }
-
-
-    RuntimeValue getms(
-        std::vector<RuntimeValue*>& args
-    )
-    {
-        if (args.size() != 1)
-        {
-            throw std::runtime_error(
-                "time.getms() expects no arguments."
-            );
-        }
-
-        TimeObject* time =
-            getTimeObject(args[0]);
-
-        if (time == nullptr)
-        {
-            throw std::runtime_error(
-                "time.getms() receiver is not a time object."
-            );
-        }
-
-        return RuntimeValue(
-            getSubsecond(
-                time->getValue()
-            ) / NS_PER_MS
-        );
-    }
-
-
-    RuntimeValue getns(
-        std::vector<RuntimeValue*>& args
-    )
-    {
-        if (args.size() != 1)
-        {
-            throw std::runtime_error(
-                "time.getns() expects no arguments."
-            );
-        }
-
-        TimeObject* time =
-            getTimeObject(args[0]);
-
-        if (time == nullptr)
-        {
-            throw std::runtime_error(
-                "time.getns() receiver is not a time object."
-            );
-        }
-
-        return RuntimeValue(
-            getSubsecond(
-                time->getValue()
-            ) % NS_PER_MS
-        );
-    }
-
-
-    /*
-     * t.set(...)
-     */
-    RuntimeValue set(
-        std::vector<RuntimeValue*>& args
-    )
-    {
-        if (
-            args.size() != 2 &&
-            args.size() != 9
-        )
-        {
-            throw std::runtime_error(
-                "time.set() expects 1 or 8 arguments."
-            );
-        }
-
-        TimeObject* time =
-            getTimeObject(args[0]);
-
-        if (time == nullptr)
-        {
-            throw std::runtime_error(
-                "time.set() receiver is not a time object."
-            );
-        }
-
-
-        /*
-         * t.set(time)
-         */
-        if (args.size() == 2)
-        {
-            RuntimeValue* value =
-                args[1];
-
-            if (value == nullptr)
-            {
-                throw std::runtime_error(
-                    "time.set() argument cannot be null."
-                );
-            }
-
-
-            if (value->isObject())
-            {
-                TimeObject* source =
-                    dynamic_cast<TimeObject*>(
-                        value->getObject()
-                    );
-
-                if (source == nullptr)
-                {
-                    throw std::runtime_error(
-                        "time.set() argument must be a time object."
-                    );
-                }
-
-                time->setValue(
-                    source->getValue()
-                );
-
-                return RuntimeValue(nullptr);
-            }
-
-
-            /*
-             * t.set(int64)
-             */
-            if (
-                value->is<std::int64_t>()
-            )
-            {
-                time->setValue(
-                    value->get<std::int64_t>()
-                );
-
-                return RuntimeValue(nullptr);
-            }
-
-
-            /*
-             * t.set(vector)
-             */
-            if (value->isVector())
-            {
-                RuntimeValue_Vector* vector =
-                    value->getVector();
-
-                if (
-                    vector == nullptr ||
-                    vector->size() != 8
-                )
-                {
-                    throw std::runtime_error(
-                        "time.set() vector must contain 8 values."
-                    );
-                }
-
-                for (std::size_t i = 0; i < 8; ++i)
-                {
-                    if (
-                        !vector->at(i).is<std::int64_t>()
-                    )
-                    {
-                        throw std::runtime_error(
-                            "time.set() vector values must be integers."
-                        );
-                    }
-                }
-
-                setCalendar(
-                    *time,
-                    vector->at(0).get<std::int64_t>(),
-                    vector->at(1).get<std::int64_t>(),
-                    vector->at(2).get<std::int64_t>(),
-                    vector->at(3).get<std::int64_t>(),
-                    vector->at(4).get<std::int64_t>(),
-                    vector->at(5).get<std::int64_t>(),
-                    vector->at(6).get<std::int64_t>(),
-                    vector->at(7).get<std::int64_t>()
-                );
-
-                return RuntimeValue(nullptr);
-            }
-
-            throw std::runtime_error(
-                "time.set() argument must be a time object, integer or vector."
-            );
-        }
-
-
-        /*
-         * t.set(
-         *     year,
-         *     month,
-         *     day,
-         *     hour,
-         *     min,
-         *     sec,
-         *     ms,
-         *     ns
-         * )
-         */
-        for (std::size_t i = 1; i < 9; ++i)
-        {
-            if (args[i] == nullptr)
-            {
-                throw std::runtime_error(
-                    "time.set() arguments cannot be null."
-                );
-            }
-
-            if (
-                !args[i]->is<std::int64_t>()
-            )
-            {
-                throw std::runtime_error(
-                    "time.set() arguments must be integers."
-                );
-            }
-        }
-
-        setCalendar(
-            *time,
-            args[1]->get<std::int64_t>(),
-            args[2]->get<std::int64_t>(),
-            args[3]->get<std::int64_t>(),
-            args[4]->get<std::int64_t>(),
-            args[5]->get<std::int64_t>(),
-            args[6]->get<std::int64_t>(),
-            args[7]->get<std::int64_t>(),
-            args[8]->get<std::int64_t>()
-        );
-
-        return RuntimeValue(nullptr);
-    }
-
-
-    /*
-     * time.set(...)
-     */
-    RuntimeValue set(
-        const std::vector<RuntimeValue>& args
-    )
-    {
-        if (
-            args.size() != 1 &&
-            args.size() != 8
-        )
-        {
-            throw std::runtime_error(
-                "time.set() expects 1 or 8 arguments."
-            );
-        }
-
-        RuntimeObjectType* type =
-            runtime.objects.findType(
-                "time"
-            );
-
-        if (type == nullptr)
-        {
-            throw std::runtime_error(
-                "time type is not initialized."
-            );
-        }
-
-
-        /*
-         * time.set(time)
-         */
         if (args.size() == 1)
         {
-            if (args[0].isObject())
-            {
-                const TimeObject* source =
-                    dynamic_cast<const TimeObject*>(
-                        args[0].getObject()
-                );
+            const RuntimeValue& argument = args[0];
 
+            if (argument.isObject())
+            {
+                const TimeObject* source = getTimeObject(argument);
                 if (source == nullptr)
                 {
                     throw std::runtime_error(
-                        "time.set() argument must be a time object, integer or vector."
+                        "time.create() expects a time object, timestamp, float or calendar vector."
                     );
                 }
-
-                auto object =
-                    runtime.objects.createObject<
-                        TimeObject
-                    >(
-                        type->getID(),
-                        source->getValue()
-                    );
-
-                return RuntimeValue::fromObject(
-                    std::move(object)
-                );
+                return createTimeValue(source->getValue());
             }
 
+            if (argument.is<INT>())
+                return createTimeValue(argument.get<INT>());
 
-            /*
-             * time.set(int64)
-             */
-            if (
-                args[0].is<std::int64_t>()
-            )
-            {
-                auto object =
-                    runtime.objects.createObject<
-                        TimeObject
-                    >(
-                        type->getID(),
-                        args[0].get<std::int64_t>()
-                    );
-
-                return RuntimeValue::fromObject(
-                    std::move(object)
-                );
-            }
-
-
-            /*
-             * time.set(vector)
-             */
-            if (args[0].isVector())
-            {
-                const RuntimeValue_Vector* vector =
-                    args[0].getVector();
-
-                if (
-                    vector == nullptr ||
-                    vector->size() != 8
-                )
-                {
-                    throw std::runtime_error(
-                        "time.set() vector must contain 8 values."
-                    );
-                }
-
-                for (std::size_t i = 0; i < 8; ++i)
-                {
-                    if (
-                        !vector->at(i).is<std::int64_t>()
-                    )
-                    {
-                        throw std::runtime_error(
-                            "time.set() vector values must be integers."
-                        );
-                    }
-                }
-
-                auto object =
-                    runtime.objects.createObject<
-                        TimeObject
-                    >(
-                        type->getID(),
-                        0
-                    );
-
-                setCalendar(
-                    *object,
-                    vector->at(0).get<std::int64_t>(),
-                    vector->at(1).get<std::int64_t>(),
-                    vector->at(2).get<std::int64_t>(),
-                    vector->at(3).get<std::int64_t>(),
-                    vector->at(4).get<std::int64_t>(),
-                    vector->at(5).get<std::int64_t>(),
-                    vector->at(6).get<std::int64_t>(),
-                    vector->at(7).get<std::int64_t>()
+            if (argument.is<FLT>())
+                return createTimeValue(
+                    floatingToNanoseconds(argument.get<FLT>(), "create")
                 );
 
-                return RuntimeValue::fromObject(
-                    std::move(object)
-                );
-            }
+            if (argument.isVector())
+                return createFromCalendarVector(*argument.getVector());
 
             throw std::runtime_error(
-                "time.set() argument must be a time object, integer or vector."
+                "time.create() expects a time object, integer timestamp, "
+                "float seconds or an 8-element calendar vector."
             );
         }
 
-
-        /*
-         * time.set(
-         *     year,
-         *     month,
-         *     day,
-         *     hour,
-         *     min,
-         *     sec,
-         *     ms,
-         *     ns
-         * )
-         */
-        for (const RuntimeValue& value : args)
+        if (args.size() != 8)
         {
-            if (
-                !value.is<std::int64_t>()
-            )
+            throw std::runtime_error(
+                "time.create() expects 0, 1 or 8 arguments."
+            );
+        }
+
+        for (const RuntimeValue& argument : args)
+        {
+            if (!argument.is<INT>())
             {
                 throw std::runtime_error(
-                    "time.set() arguments must be integers."
+                    "time.create() calendar arguments must be integers."
                 );
             }
         }
 
-        auto object =
-            runtime.objects.createObject<
-                TimeObject
-            >(
-                type->getID(),
-                0
-            );
-
-        setCalendar(
-            *object,
-            args[0].get<std::int64_t>(),
-            args[1].get<std::int64_t>(),
-            args[2].get<std::int64_t>(),
-            args[3].get<std::int64_t>(),
-            args[4].get<std::int64_t>(),
-            args[5].get<std::int64_t>(),
-            args[6].get<std::int64_t>(),
-            args[7].get<std::int64_t>()
-        );
-
-        return RuntimeValue::fromObject(
-            std::move(object)
+        return createTimeValue(
+            calendarToTimestampNs(
+                args[0].get<INT>(), args[1].get<INT>(),
+                args[2].get<INT>(), args[3].get<INT>(),
+                args[4].get<INT>(), args[5].get<INT>(),
+                args[6].get<INT>(), args[7].get<INT>()
+            )
         );
     }
 
-
-    RuntimeValue setin_ns(
-        std::vector<RuntimeValue*>& args
-    )
+    RuntimeValue getrealtimeyear(const VEC<RuntimeValue>& args)
     {
-        if (args.size() != 2)
+        if (!args.empty())
+            throw std::runtime_error("time.getrealtimeyear() expects no arguments.");
+        return RuntimeValue(static_cast<INT>(currentLocalTime().tm_year + 1900));
+    }
+
+    RuntimeValue getrealtimemonth(const VEC<RuntimeValue>& args)
+    {
+        if (!args.empty())
+            throw std::runtime_error("time.getrealtimemonth() expects no arguments.");
+        return RuntimeValue(static_cast<INT>(currentLocalTime().tm_mon + 1));
+    }
+
+    RuntimeValue getrealtimeday(const VEC<RuntimeValue>& args)
+    {
+        if (!args.empty())
+            throw std::runtime_error("time.getrealtimeday() expects no arguments.");
+        return RuntimeValue(static_cast<INT>(currentLocalTime().tm_mday));
+    }
+
+    RuntimeValue getrealtimehour(const VEC<RuntimeValue>& args)
+    {
+        if (!args.empty())
+            throw std::runtime_error("time.getrealtimehour() expects no arguments.");
+        return RuntimeValue(static_cast<INT>(currentLocalTime().tm_hour));
+    }
+
+    RuntimeValue getrealtimemin(const VEC<RuntimeValue>& args)
+    {
+        if (!args.empty())
+            throw std::runtime_error("time.getrealtimemin() expects no arguments.");
+        return RuntimeValue(static_cast<INT>(currentLocalTime().tm_min));
+    }
+
+    RuntimeValue getrealtimesec(const VEC<RuntimeValue>& args)
+    {
+        if (!args.empty())
+            throw std::runtime_error("time.getrealtimesec() expects no arguments.");
+        return RuntimeValue(static_cast<INT>(currentLocalTime().tm_sec));
+    }
+
+    RuntimeValue getyear(const VEC<RuntimeValue>& args)
+    {
+        return readTime(args, "getyear", [](const TimeObject& object)
+        {
+            return static_cast<INT>(getLocalTime(object.getValue()).tm_year + 1900);
+        });
+    }
+
+    RuntimeValue getmonth(const VEC<RuntimeValue>& args)
+    {
+        return readTime(args, "getmonth", [](const TimeObject& object)
+        {
+            return static_cast<INT>(getLocalTime(object.getValue()).tm_mon + 1);
+        });
+    }
+
+    RuntimeValue getday(const VEC<RuntimeValue>& args)
+    {
+        return readTime(args, "getday", [](const TimeObject& object)
+        {
+            return static_cast<INT>(getLocalTime(object.getValue()).tm_mday);
+        });
+    }
+
+    RuntimeValue gethour(const VEC<RuntimeValue>& args)
+    {
+        return getRelativehour(args);
+    }
+
+    RuntimeValue getmin(const VEC<RuntimeValue>& args)
+    {
+        return readTime(args, "getmin", [](const TimeObject& object)
+        {
+            return floorDiv(object.getValue(), NS_PER_MIN);
+        });
+    }
+
+    RuntimeValue getmin_float(const VEC<RuntimeValue>& args)
+    {
+        return readTime(args, "getmin_float", [](const TimeObject& object)
+        {
+            return static_cast<FLT>(object.getValue()) /
+                   static_cast<FLT>(NS_PER_MIN);
+        });
+    }
+
+    RuntimeValue getsec(const VEC<RuntimeValue>& args)
+    {
+        return readTime(args, "getsec", [](const TimeObject& object)
+        {
+            return floorDiv(object.getValue(), NS_PER_SEC);
+        });
+    }
+
+    RuntimeValue getsec_float(const VEC<RuntimeValue>& args)
+    {
+        return readTime(args, "getsec_float", [](const TimeObject& object)
+        {
+            return static_cast<FLT>(object.getValue()) /
+                   static_cast<FLT>(NS_PER_SEC);
+        });
+    }
+
+    RuntimeValue getms(const VEC<RuntimeValue>& args)
+    {
+        return readTime(args, "getms", [](const TimeObject& object)
+        {
+            return floorDiv(object.getValue(), NS_PER_MS);
+        });
+    }
+
+    RuntimeValue getns(const VEC<RuntimeValue>& args)
+    {
+        return readTime(args, "getns", [](const TimeObject& object)
+        {
+            return object.getValue();
+        });
+    }
+
+    RuntimeValue getRelativeyear(const VEC<RuntimeValue>& args)
+    {
+        return getyear(args);
+    }
+
+    RuntimeValue getRelativemonth(const VEC<RuntimeValue>& args)
+    {
+        return getmonth(args);
+    }
+
+    RuntimeValue getRelativeday(const VEC<RuntimeValue>& args)
+    {
+        return getday(args);
+    }
+
+    RuntimeValue getRelativehour(const VEC<RuntimeValue>& args)
+    {
+        return readTime(args, "getRelativehour", [](const TimeObject& object)
+        {
+            return static_cast<INT>(getLocalTime(object.getValue()).tm_hour);
+        });
+    }
+
+    RuntimeValue getRelativemin(const VEC<RuntimeValue>& args)
+    {
+        return readTime(args, "getRelativemin", [](const TimeObject& object)
+        {
+            return static_cast<INT>(getLocalTime(object.getValue()).tm_min);
+        });
+    }
+
+    RuntimeValue getRelativesec(const VEC<RuntimeValue>& args)
+    {
+        return readTime(args, "getRelativesec", [](const TimeObject& object)
+        {
+            return static_cast<INT>(getLocalTime(object.getValue()).tm_sec);
+        });
+    }
+
+    RuntimeValue getRelativems(const VEC<RuntimeValue>& args)
+    {
+        return readTime(args, "getRelativems", [](const TimeObject& object)
+        {
+            return getSubsecondNs(object.getValue()) / NS_PER_MS;
+        });
+    }
+
+    RuntimeValue getRelativens(const VEC<RuntimeValue>& args)
+    {
+        return readTime(args, "getRelativens", [](const TimeObject& object)
+        {
+            return getSubsecondNs(object.getValue()) % NS_PER_MS;
+        });
+    }
+
+    RuntimeValue formatted(const VEC<RuntimeValue>& args)
+    {
+        const TimeObject& object = requireTimeObject(args, "formatted");
+        const std::tm calendar = getLocalTime(object.getValue());
+        const INT subsecondNs = getSubsecondNs(object.getValue());
+
+        auto result = std::make_unique<RuntimeValue_Vector>();
+        result->pushback(RuntimeValue(static_cast<INT>(calendar.tm_year + 1900)));
+        result->pushback(RuntimeValue(static_cast<INT>(calendar.tm_mon + 1)));
+        result->pushback(RuntimeValue(static_cast<INT>(calendar.tm_mday)));
+        result->pushback(RuntimeValue(static_cast<INT>(calendar.tm_hour)));
+        result->pushback(RuntimeValue(static_cast<INT>(calendar.tm_min)));
+        result->pushback(RuntimeValue(static_cast<INT>(calendar.tm_sec)));
+        result->pushback(RuntimeValue(subsecondNs / NS_PER_MS));
+        result->pushback(RuntimeValue(subsecondNs % NS_PER_MS));
+
+        return RuntimeValue(std::move(result));
+    }
+
+    RuntimeValue set(VEC<RuntimeValue*>& args)
+    {
+        if (args.size() < 2)
         {
             throw std::runtime_error(
-                "time.setin_ns() expects 1 argument."
+                "time.set() expects a timestamp, time object, calendar vector "
+                "or 8 calendar components."
             );
         }
 
-        if (
-            args[0] == nullptr ||
-            args[1] == nullptr
-        )
-        {
-            throw std::runtime_error(
-                "time.setin_ns() received a null argument."
-            );
-        }
-
-        TimeObject* time =
-            getTimeObject(args[0]);
-
-        if (time == nullptr)
-        {
-            throw std::runtime_error(
-                "time.setin_ns() receiver is not a time object."
-            );
-        }
-
-        if (
-            !args[1]->is<std::int64_t>()
-        )
-        {
-            throw std::runtime_error(
-                "time.setin_ns() expects an integer."
-            );
-        }
-
-        const std::int64_t value =
-            args[1]->get<std::int64_t>();
-
-        checkRange(
-            value,
-            0,
-            999999999,
-            "ns"
+        TimeObject& target = requireMutableTimeObject(
+            args,
+            "set",
+            args.size()
         );
 
-        time->setValue(
-            time->getValue() -
-            getSubsecond(time->getValue()) +
-            value
-        );
+        if (args.size() == 2)
+        {
+            RuntimeValue* argument = args[1];
+            if (argument == nullptr)
+                throw std::runtime_error("time.set() received a null argument.");
+
+            if (argument->isObject())
+            {
+                const TimeObject* source = getTimeObject(argument);
+                if (source == nullptr)
+                    throw std::runtime_error("time.set() expects a time object.");
+                target.setValue(source->getValue());
+                return RuntimeValue(nullptr);
+            }
+
+            if (argument->is<INT>())
+            {
+                target.setValue(argument->get<INT>());
+                return RuntimeValue(nullptr);
+            }
+
+            if (argument->is<FLT>())
+            {
+                target.setValue(floatingToNanoseconds(argument->get<FLT>(), "set"));
+                return RuntimeValue(nullptr);
+            }
+
+            if (argument->isVector())
+            {
+                const RuntimeValue_Vector* vector = argument->getVector();
+                if (vector == nullptr || vector->size() != 8)
+                    throw std::runtime_error("time.set() calendar vector must contain 8 values.");
+
+                INT values[8]{};
+                for (std::size_t index = 0; index < 8; ++index)
+                    values[index] = requireInteger(&vector->at(static_cast<INT>(index)), "set");
+
+                target.setValue(calendarToTimestampNs(
+                    values[0], values[1], values[2], values[3],
+                    values[4], values[5], values[6], values[7]
+                ));
+                return RuntimeValue(nullptr);
+            }
+
+            throw std::runtime_error(
+                "time.set() expects an integer timestamp, float seconds, "
+                "time object or calendar vector."
+            );
+        }
+
+        if (args.size() != 9)
+            throw std::runtime_error("time.set() expects 1 or 8 values after the receiver.");
+
+        INT values[8]{};
+        for (std::size_t index = 0; index < 8; ++index)
+            values[index] = requireInteger(args[index + 1], "set");
+
+        target.setValue(calendarToTimestampNs(
+            values[0], values[1], values[2], values[3],
+            values[4], values[5], values[6], values[7]
+        ));
 
         return RuntimeValue(nullptr);
     }
 
-
-    RuntimeValue setin_ms(
-        std::vector<RuntimeValue*>& args
-    )
+    RuntimeValue setns(VEC<RuntimeValue*>& args)
     {
-        if (args.size() != 2)
-        {
-            throw std::runtime_error(
-                "time.setin_ms() expects 1 argument."
-            );
-        }
+        TimeObject& object = requireMutableTimeObject(args, "setns");
+        object.setValue(requireInteger(args[1], "setns"));
+        return RuntimeValue(nullptr);
+    }
 
-        if (
-            args[0] == nullptr ||
-            args[1] == nullptr
-        )
-        {
-            throw std::runtime_error(
-                "time.setin_ms() received a null argument."
-            );
-        }
+    RuntimeValue setms(VEC<RuntimeValue*>& args)
+    {
+        TimeObject& object = requireMutableTimeObject(args, "setms");
+        object.setValue(checkedMultiply(requireInteger(args[1], "setms"), NS_PER_MS, "setting milliseconds"));
+        return RuntimeValue(nullptr);
+    }
 
-        TimeObject* time =
-            getTimeObject(args[0]);
+    RuntimeValue setsec(VEC<RuntimeValue*>& args)
+    {
+        TimeObject& object = requireMutableTimeObject(args, "setsec");
+        object.setValue(checkedMultiply(requireInteger(args[1], "setsec"), NS_PER_SEC, "setting seconds"));
+        return RuntimeValue(nullptr);
+    }
 
-        if (time == nullptr)
-        {
-            throw std::runtime_error(
-                "time.setin_ms() receiver is not a time object."
-            );
-        }
+    RuntimeValue setsec_float(VEC<RuntimeValue*>& args)
+    {
+        TimeObject& object = requireMutableTimeObject(args, "setsec_float");
+        object.setValue(floatingToNanoseconds(requireNumber(args[1], "setsec_float"), "setsec_float"));
+        return RuntimeValue(nullptr);
+    }
 
-        if (
-            !args[1]->is<std::int64_t>()
-        )
-        {
-            throw std::runtime_error(
-                "time.setin_ms() expects an integer."
-            );
-        }
+    RuntimeValue setmin(VEC<RuntimeValue*>& args)
+    {
+        TimeObject& object = requireMutableTimeObject(args, "setmin");
+        object.setValue(checkedMultiply(requireInteger(args[1], "setmin"), NS_PER_MIN, "setting minutes"));
+        return RuntimeValue(nullptr);
+    }
 
-        const std::int64_t value =
-            args[1]->get<std::int64_t>();
-
-        checkRange(
-            value,
-            0,
-            999,
-            "ms"
+    RuntimeValue setmin_float(VEC<RuntimeValue*>& args)
+    {
+        TimeObject& object = requireMutableTimeObject(args, "setmin_float");
+        const FLT minutes = requireNumber(args[1], "setmin_float");
+        if (!std::isfinite(minutes))
+            throw std::runtime_error("time.setmin_float() expects a finite number.");
+        const long double ns = std::round(
+            static_cast<long double>(minutes) * static_cast<long double>(NS_PER_MIN)
         );
+        if (ns < static_cast<long double>(std::numeric_limits<INT>::min()) ||
+            ns > static_cast<long double>(std::numeric_limits<INT>::max()))
+            throw std::runtime_error("time.setmin_float() is outside the supported range.");
+        object.setValue(static_cast<INT>(ns));
+        return RuntimeValue(nullptr);
+    }
 
-        const std::int64_t subsecond =
-            getSubsecond(
-                time->getValue()
-            );
+    RuntimeValue setRelativeyear(VEC<RuntimeValue*>& args)
+    {
+        return mutateTime(args, "setRelativeyear", setCalendarYear);
+    }
 
-        time->setValue(
-            time->getValue() -
-            subsecond +
+    RuntimeValue setRelativemonth(VEC<RuntimeValue*>& args)
+    {
+        return mutateTime(args, "setRelativemonth", setCalendarMonth);
+    }
+
+    RuntimeValue setRelativeday(VEC<RuntimeValue*>& args)
+    {
+        return mutateTime(args, "setRelativeday", setCalendarDay);
+    }
+
+    RuntimeValue setRelativehour(VEC<RuntimeValue*>& args)
+    {
+        return mutateTime(args, "setRelativehour", [](TimeObject& object, INT value)
+        {
+            if (value < 0 || value > 23)
+                throw std::runtime_error("time.setRelativehour() hour must be between 0 and 23.");
+            replaceCalendar(object, [value](std::tm& calendar)
+            {
+                calendar.tm_hour = static_cast<int>(value);
+            });
+        });
+    }
+
+    RuntimeValue setRelativemin(VEC<RuntimeValue*>& args)
+    {
+        return mutateTime(args, "setRelativemin", [](TimeObject& object, INT value)
+        {
+            if (value < 0 || value > 59)
+                throw std::runtime_error("time.setRelativemin() minute must be between 0 and 59.");
+            replaceCalendar(object, [value](std::tm& calendar)
+            {
+                calendar.tm_min = static_cast<int>(value);
+            });
+        });
+    }
+
+    RuntimeValue setRelativesec(VEC<RuntimeValue*>& args)
+    {
+        return mutateTime(args, "setRelativesec", [](TimeObject& object, INT value)
+        {
+            if (value < 0 || value > 59)
+                throw std::runtime_error("time.setRelativesec() second must be between 0 and 59.");
+            replaceCalendar(object, [value](std::tm& calendar)
+            {
+                calendar.tm_sec = static_cast<int>(value);
+            });
+        });
+    }
+
+    RuntimeValue setRelativems(VEC<RuntimeValue*>& args)
+    {
+        TimeObject& object = requireMutableTimeObject(args, "setRelativems");
+        const INT value = requireInteger(args[1], "setRelativems");
+        if (value < 0 || value > 999)
+            throw std::runtime_error("time.setRelativems() milliseconds must be between 0 and 999.");
+
+        const INT timestamp = object.getValue();
+        const INT subsecond = getSubsecondNs(timestamp);
+        object.setValue(
+            timestamp - subsecond +
             value * NS_PER_MS +
             (subsecond % NS_PER_MS)
         );
-
         return RuntimeValue(nullptr);
     }
 
-
-    RuntimeValue setin_sec(
-        std::vector<RuntimeValue*>& args
-    )
+    RuntimeValue setRelativens(VEC<RuntimeValue*>& args)
     {
-        if (args.size() != 2)
-        {
-            throw std::runtime_error(
-                "time.setin_sec() expects 1 argument."
-            );
-        }
+        TimeObject& object = requireMutableTimeObject(args, "setRelativens");
+        const INT value = requireInteger(args[1], "setRelativens");
+        if (value < 0 || value >= NS_PER_MS)
+            throw std::runtime_error("time.setRelativens() nanosecond remainder must be between 0 and 999999.");
 
-        if (
-            args[0] == nullptr ||
-            args[1] == nullptr
-        )
-        {
-            throw std::runtime_error(
-                "time.setin_sec() received a null argument."
-            );
-        }
-
-        TimeObject* time =
-            getTimeObject(args[0]);
-
-        if (time == nullptr)
-        {
-            throw std::runtime_error(
-                "time.setin_sec() receiver is not a time object."
-            );
-        }
-
-        if (
-            !args[1]->is<std::int64_t>()
-        )
-        {
-            throw std::runtime_error(
-                "time.setin_sec() expects an integer."
-            );
-        }
-
-        const std::int64_t value =
-            args[1]->get<std::int64_t>();
-
-        checkRange(
-            value,
-            0,
-            60,
-            "sec"
+        const INT timestamp = object.getValue();
+        const INT subsecond = getSubsecondNs(timestamp);
+        object.setValue(
+            timestamp - subsecond +
+            (subsecond / NS_PER_MS) * NS_PER_MS +
+            value
         );
-
-        std::tm tmValue =
-            getLocalTime(
-                time->getValue()
-            );
-
-        tmValue.tm_sec =
-            static_cast<int>(value);
-
-        tmValue.tm_isdst = -1;
-
-        const std::time_t timestamp =
-            std::mktime(
-                &tmValue
-            );
-
-        if (
-            timestamp ==
-            static_cast<std::time_t>(-1)
-        )
-        {
-            throw std::runtime_error(
-                "Failed to set seconds."
-            );
-        }
-
-        time->setValue(
-            static_cast<std::int64_t>(
-                timestamp
-            ) * NS_PER_SEC +
-            getSubsecond(
-                time->getValue()
-            )
-        );
-
         return RuntimeValue(nullptr);
     }
 
-
-    RuntimeValue setin_min(
-        std::vector<RuntimeValue*>& args
-    )
+    RuntimeValue addns(VEC<RuntimeValue*>& args)
     {
-        if (args.size() != 2)
+        return addToTime(args, "addns", [](TimeObject& object, INT value)
         {
-            throw std::runtime_error(
-                "time.setin_min() expects 1 argument."
-            );
-        }
-
-        if (
-            args[0] == nullptr ||
-            args[1] == nullptr
-        )
-        {
-            throw std::runtime_error(
-                "time.setin_min() received a null argument."
-            );
-        }
-
-        TimeObject* time =
-            getTimeObject(args[0]);
-
-        if (time == nullptr)
-        {
-            throw std::runtime_error(
-                "time.setin_min() receiver is not a time object."
-            );
-        }
-
-        if (
-            !args[1]->is<std::int64_t>()
-        )
-        {
-            throw std::runtime_error(
-                "time.setin_min() expects an integer."
-            );
-        }
-
-        const std::int64_t value =
-            args[1]->get<std::int64_t>();
-
-        checkRange(
-            value,
-            0,
-            59,
-            "min"
-        );
-
-        std::tm tmValue =
-            getLocalTime(
-                time->getValue()
-            );
-
-        tmValue.tm_min =
-            static_cast<int>(value);
-
-        tmValue.tm_isdst = -1;
-
-        const std::time_t timestamp =
-            std::mktime(
-                &tmValue
-            );
-
-        if (
-            timestamp ==
-            static_cast<std::time_t>(-1)
-        )
-        {
-            throw std::runtime_error(
-                "Failed to set minutes."
-            );
-        }
-
-        time->setValue(
-            static_cast<std::int64_t>(
-                timestamp
-            ) * NS_PER_SEC +
-            getSubsecond(
-                time->getValue()
-            )
-        );
-
-        return RuntimeValue(nullptr);
+            object.setValue(checkedAdd(object.getValue(), value, "adding nanoseconds"));
+        });
     }
 
-
-    RuntimeValue setin_hour(
-        std::vector<RuntimeValue*>& args
-    )
+    RuntimeValue addms(VEC<RuntimeValue*>& args)
     {
-        if (args.size() != 2)
+        return addToTime(args, "addms", [](TimeObject& object, INT value)
         {
-            throw std::runtime_error(
-                "time.setin_hour() expects 1 argument."
-            );
-        }
-
-        if (
-            args[0] == nullptr ||
-            args[1] == nullptr
-        )
-        {
-            throw std::runtime_error(
-                "time.setin_hour() received a null argument."
-            );
-        }
-
-        TimeObject* time =
-            getTimeObject(args[0]);
-
-        if (time == nullptr)
-        {
-            throw std::runtime_error(
-                "time.setin_hour() receiver is not a time object."
-            );
-        }
-
-        if (
-            !args[1]->is<std::int64_t>()
-        )
-        {
-            throw std::runtime_error(
-                "time.setin_hour() expects an integer."
-            );
-        }
-
-        const std::int64_t value =
-            args[1]->get<std::int64_t>();
-
-        checkRange(
-            value,
-            0,
-            23,
-            "hour"
-        );
-
-        std::tm tmValue =
-            getLocalTime(
-                time->getValue()
-            );
-
-        tmValue.tm_hour =
-            static_cast<int>(value);
-
-        tmValue.tm_isdst = -1;
-
-        const std::time_t timestamp =
-            std::mktime(
-                &tmValue
-            );
-
-        if (
-            timestamp ==
-            static_cast<std::time_t>(-1)
-        )
-        {
-            throw std::runtime_error(
-                "Failed to set hour."
-            );
-        }
-
-        time->setValue(
-            static_cast<std::int64_t>(
-                timestamp
-            ) * NS_PER_SEC +
-            getSubsecond(
-                time->getValue()
-            )
-        );
-
-        return RuntimeValue(nullptr);
+            addAbsolute(object, value, NS_PER_MS, "adding milliseconds");
+        });
     }
 
-
-    RuntimeValue setin_day(
-        std::vector<RuntimeValue*>& args
-    )
+    RuntimeValue addsec(VEC<RuntimeValue*>& args)
     {
-        if (args.size() != 2)
+        return addToTime(args, "addsec", [](TimeObject& object, INT value)
         {
-            throw std::runtime_error(
-                "time.setin_day() expects 1 argument."
-            );
-        }
-
-        if (
-            args[0] == nullptr ||
-            args[1] == nullptr
-        )
-        {
-            throw std::runtime_error(
-                "time.setin_day() received a null argument."
-            );
-        }
-
-        TimeObject* time =
-            getTimeObject(args[0]);
-
-        if (time == nullptr)
-        {
-            throw std::runtime_error(
-                "time.setin_day() receiver is not a time object."
-            );
-        }
-
-        if (
-            !args[1]->is<std::int64_t>()
-        )
-        {
-            throw std::runtime_error(
-                "time.setin_day() expects an integer."
-            );
-        }
-
-        const std::int64_t value =
-            args[1]->get<std::int64_t>();
-
-        checkRange(
-            value,
-            1,
-            31,
-            "day"
-        );
-
-        std::tm tmValue =
-            getLocalTime(
-                time->getValue()
-            );
-
-        tmValue.tm_mday =
-            static_cast<int>(value);
-
-        tmValue.tm_isdst = -1;
-
-        const std::time_t timestamp =
-            std::mktime(
-                &tmValue
-            );
-
-        if (
-            timestamp ==
-            static_cast<std::time_t>(-1)
-        )
-        {
-            throw std::runtime_error(
-                "Failed to set day."
-            );
-        }
-
-        time->setValue(
-            static_cast<std::int64_t>(
-                timestamp
-            ) * NS_PER_SEC +
-            getSubsecond(
-                time->getValue()
-            )
-        );
-
-        return RuntimeValue(nullptr);
+            addAbsolute(object, value, NS_PER_SEC, "adding seconds");
+        });
     }
 
-
-    RuntimeValue setin_month(
-        std::vector<RuntimeValue*>& args
-    )
+    RuntimeValue addmin(VEC<RuntimeValue*>& args)
     {
-        if (args.size() != 2)
+        return addToTime(args, "addmin", [](TimeObject& object, INT value)
         {
-            throw std::runtime_error(
-                "time.setin_month() expects 1 argument."
-            );
-        }
-
-        if (
-            args[0] == nullptr ||
-            args[1] == nullptr
-        )
-        {
-            throw std::runtime_error(
-                "time.setin_month() received a null argument."
-            );
-        }
-
-        TimeObject* time =
-            getTimeObject(args[0]);
-
-        if (time == nullptr)
-        {
-            throw std::runtime_error(
-                "time.setin_month() receiver is not a time object."
-            );
-        }
-
-        if (
-            !args[1]->is<std::int64_t>()
-        )
-        {
-            throw std::runtime_error(
-                "time.setin_month() expects an integer."
-            );
-        }
-
-        const std::int64_t value =
-            args[1]->get<std::int64_t>();
-
-        checkRange(
-            value,
-            1,
-            12,
-            "month"
-        );
-
-        std::tm tmValue =
-            getLocalTime(
-                time->getValue()
-            );
-
-        tmValue.tm_mon =
-            static_cast<int>(
-                value - 1
-            );
-
-        tmValue.tm_isdst = -1;
-
-        const std::time_t timestamp =
-            std::mktime(
-                &tmValue
-            );
-
-        if (
-            timestamp ==
-            static_cast<std::time_t>(-1)
-        )
-        {
-            throw std::runtime_error(
-                "Failed to set month."
-            );
-        }
-
-        time->setValue(
-            static_cast<std::int64_t>(
-                timestamp
-            ) * NS_PER_SEC +
-            getSubsecond(
-                time->getValue()
-            )
-        );
-
-        return RuntimeValue(nullptr);
+            addAbsolute(object, value, NS_PER_MIN, "adding minutes");
+        });
     }
 
-
-    RuntimeValue addin_ns(
-        std::vector<RuntimeValue*>& args
-    )
+    RuntimeValue addhour(VEC<RuntimeValue*>& args)
     {
-        if (args.size() != 2)
+        return addToTime(args, "addhour", [](TimeObject& object, INT value)
         {
-            throw std::runtime_error(
-                "time.addin_ns() expects 1 argument."
-            );
-        }
-
-        if (
-            args[0] == nullptr ||
-            args[1] == nullptr
-        )
-        {
-            throw std::runtime_error(
-                "time.addin_ns() received a null argument."
-            );
-        }
-
-        TimeObject* time =
-            getTimeObject(args[0]);
-
-        if (time == nullptr)
-        {
-            throw std::runtime_error(
-                "time.addin_ns() receiver is not a time object."
-            );
-        }
-
-        if (
-            !args[1]->is<std::int64_t>()
-        )
-        {
-            throw std::runtime_error(
-                "time.addin_ns() expects an integer."
-            );
-        }
-
-        time->setValue(
-            time->getValue() +
-            args[1]->get<std::int64_t>()
-        );
-
-        return RuntimeValue(nullptr);
+            addAbsolute(object, value, NS_PER_HOUR, "adding hours");
+        });
     }
 
-
-    RuntimeValue addin_ms(
-        std::vector<RuntimeValue*>& args
-    )
+    RuntimeValue addday(VEC<RuntimeValue*>& args)
     {
-        if (args.size() != 2)
+        return addToTime(args, "addday", [](TimeObject& object, INT value)
         {
-            throw std::runtime_error(
-                "time.addin_ms() expects 1 argument."
-            );
-        }
-
-        if (
-            args[0] == nullptr ||
-            args[1] == nullptr
-        )
-        {
-            throw std::runtime_error(
-                "time.addin_ms() received a null argument."
-            );
-        }
-
-        TimeObject* time =
-            getTimeObject(args[0]);
-
-        if (time == nullptr)
-        {
-            throw std::runtime_error(
-                "time.addin_ms() receiver is not a time object."
-            );
-        }
-
-        if (
-            !args[1]->is<std::int64_t>()
-        )
-        {
-            throw std::runtime_error(
-                "time.addin_ms() expects an integer."
-            );
-        }
-
-        time->setValue(
-            time->getValue() +
-            args[1]->get<std::int64_t>() *
-                NS_PER_MS
-        );
-
-        return RuntimeValue(nullptr);
+            addAbsolute(object, value, NS_PER_DAY, "adding days");
+        });
     }
 
-
-    RuntimeValue addin_sec(
-        std::vector<RuntimeValue*>& args
-    )
+    RuntimeValue addmonth(VEC<RuntimeValue*>& args)
     {
-        if (args.size() != 2)
+        return addToTime(args, "addmonth", [](TimeObject& object, INT value)
         {
-            throw std::runtime_error(
-                "time.addin_sec() expects 1 argument."
-            );
-        }
-
-        if (
-            args[0] == nullptr ||
-            args[1] == nullptr
-        )
-        {
-            throw std::runtime_error(
-                "time.addin_sec() received a null argument."
-            );
-        }
-
-        TimeObject* time =
-            getTimeObject(args[0]);
-
-        if (time == nullptr)
-        {
-            throw std::runtime_error(
-                "time.addin_sec() receiver is not a time object."
-            );
-        }
-
-        if (
-            !args[1]->is<std::int64_t>()
-        )
-        {
-            throw std::runtime_error(
-                "time.addin_sec() expects an integer."
-            );
-        }
-
-        time->setValue(
-            time->getValue() +
-            args[1]->get<std::int64_t>() *
-                NS_PER_SEC
-        );
-
-        return RuntimeValue(nullptr);
+            addCalendar(object, value, "month");
+        });
     }
 
-
-    RuntimeValue addin_min(
-        std::vector<RuntimeValue*>& args
-    )
+    RuntimeValue addyear(VEC<RuntimeValue*>& args)
     {
-        if (args.size() != 2)
+        return addToTime(args, "addyear", [](TimeObject& object, INT value)
         {
-            throw std::runtime_error(
-                "time.addin_min() expects 1 argument."
-            );
-        }
-
-        if (
-            args[0] == nullptr ||
-            args[1] == nullptr
-        )
-        {
-            throw std::runtime_error(
-                "time.addin_min() received a null argument."
-            );
-        }
-
-        TimeObject* time =
-            getTimeObject(args[0]);
-
-        if (time == nullptr)
-        {
-            throw std::runtime_error(
-                "time.addin_min() receiver is not a time object."
-            );
-        }
-
-        if (
-            !args[1]->is<std::int64_t>()
-        )
-        {
-            throw std::runtime_error(
-                "time.addin_min() expects an integer."
-            );
-        }
-
-        time->setValue(
-            time->getValue() +
-            args[1]->get<std::int64_t>() *
-                NS_PER_MIN
-        );
-
-        return RuntimeValue(nullptr);
+            addCalendar(object, value, "year");
+        });
     }
-
-
-    RuntimeValue addin_hour(
-        std::vector<RuntimeValue*>& args
-    )
-    {
-        if (args.size() != 2)
-        {
-            throw std::runtime_error(
-                "time.addin_hour() expects 1 argument."
-            );
-        }
-
-        if (
-            args[0] == nullptr ||
-            args[1] == nullptr
-        )
-        {
-            throw std::runtime_error(
-                "time.addin_hour() received a null argument."
-            );
-        }
-
-        TimeObject* time =
-            getTimeObject(args[0]);
-
-        if (time == nullptr)
-        {
-            throw std::runtime_error(
-                "time.addin_hour() receiver is not a time object."
-            );
-        }
-
-        if (
-            !args[1]->is<std::int64_t>()
-        )
-        {
-            throw std::runtime_error(
-                "time.addin_hour() expects an integer."
-            );
-        }
-
-        time->setValue(
-            time->getValue() +
-            args[1]->get<std::int64_t>() *
-                NS_PER_HOUR
-        );
-
-        return RuntimeValue(nullptr);
-    }
-
-
-    RuntimeValue addin_day(
-        std::vector<RuntimeValue*>& args
-    )
-    {
-        if (args.size() != 2)
-        {
-            throw std::runtime_error(
-                "time.addin_day() expects 1 argument."
-            );
-        }
-
-        if (
-            args[0] == nullptr ||
-            args[1] == nullptr
-        )
-        {
-            throw std::runtime_error(
-                "time.addin_day() received a null argument."
-            );
-        }
-
-        TimeObject* time =
-            getTimeObject(args[0]);
-
-        if (time == nullptr)
-        {
-            throw std::runtime_error(
-                "time.addin_day() receiver is not a time object."
-            );
-        }
-
-        if (
-            !args[1]->is<std::int64_t>()
-        )
-        {
-            throw std::runtime_error(
-                "time.addin_day() expects an integer."
-            );
-        }
-
-        time->setValue(
-            time->getValue() +
-            args[1]->get<std::int64_t>() *
-                NS_PER_DAY
-        );
-
-        return RuntimeValue(nullptr);
-    }
-
-
-    RuntimeValue addin_month(
-        std::vector<RuntimeValue*>& args
-    )
-    {
-        if (args.size() != 2)
-        {
-            throw std::runtime_error(
-                "time.addin_month() expects 1 argument."
-            );
-        }
-
-        if (
-            args[0] == nullptr ||
-            args[1] == nullptr
-        )
-        {
-            throw std::runtime_error(
-                "time.addin_month() received a null argument."
-            );
-        }
-
-        TimeObject* time =
-            getTimeObject(args[0]);
-
-        if (time == nullptr)
-        {
-            throw std::runtime_error(
-                "time.addin_month() receiver is not a time object."
-            );
-        }
-
-        if (
-            !args[1]->is<std::int64_t>()
-        )
-        {
-            throw std::runtime_error(
-                "time.addin_month() expects an integer."
-            );
-        }
-
-        std::tm tmValue =
-            getLocalTime(
-                time->getValue()
-            );
-
-        tmValue.tm_mon +=
-            static_cast<int>(
-                args[1]->get<std::int64_t>()
-            );
-
-        tmValue.tm_isdst = -1;
-
-        const std::time_t timestamp =
-            std::mktime(
-                &tmValue
-            );
-
-        if (
-            timestamp ==
-            static_cast<std::time_t>(-1)
-        )
-        {
-            throw std::runtime_error(
-                "Failed to add months."
-            );
-        }
-
-        time->setValue(
-            static_cast<std::int64_t>(
-                timestamp
-            ) * NS_PER_SEC +
-            getSubsecond(
-                time->getValue()
-            )
-        );
-
-        return RuntimeValue(nullptr);
-    }
-
-
-    RuntimeValue addin_year(
-        std::vector<RuntimeValue*>& args
-    )
-    {
-        if (args.size() != 2)
-        {
-            throw std::runtime_error(
-                "time.addin_year() expects 1 argument."
-            );
-        }
-
-        if (
-            args[0] == nullptr ||
-            args[1] == nullptr
-        )
-        {
-            throw std::runtime_error(
-                "time.addin_year() received a null argument."
-            );
-        }
-
-        TimeObject* time =
-            getTimeObject(args[0]);
-
-        if (time == nullptr)
-        {
-            throw std::runtime_error(
-                "time.addin_year() receiver is not a time object."
-            );
-        }
-
-        if (
-            !args[1]->is<std::int64_t>()
-        )
-        {
-            throw std::runtime_error(
-                "time.addin_year() expects an integer."
-            );
-        }
-
-        std::tm tmValue =
-            getLocalTime(
-                time->getValue()
-            );
-
-        tmValue.tm_year +=
-            static_cast<int>(
-                args[1]->get<std::int64_t>()
-            );
-
-        tmValue.tm_isdst = -1;
-
-        const std::time_t timestamp =
-            std::mktime(
-                &tmValue
-            );
-
-        if (
-            timestamp ==
-            static_cast<std::time_t>(-1)
-        )
-        {
-            throw std::runtime_error(
-                "Failed to add years."
-            );
-        }
-
-        time->setValue(
-            static_cast<std::int64_t>(
-                timestamp
-            ) * NS_PER_SEC +
-            getSubsecond(
-                time->getValue()
-            )
-        );
-
-        return RuntimeValue(nullptr);
-    }
-
-    RuntimeValue formated(
-        std::vector<RuntimeValue*>& args
-    )
-    {
-        if (args.size() != 1)
-        {
-            throw std::runtime_error(
-                "time.formated() expects no arguments."
-            );
-        }
-
-        TimeObject* time =
-            getTimeObject(args[0]);
-
-        if (time == nullptr)
-        {
-            throw std::runtime_error(
-                "time.formated() receiver is not a time object."
-            );
-        }
-
-        const std::tm tmValue =
-            getLocalTime(
-                time->getValue()
-            );
-
-        const std::int64_t subsecond =
-            getSubsecond(
-                time->getValue()
-            );
-
-        auto vector =
-            std::make_unique<RuntimeValue_Vector>();
-
-        vector->pushback(
-            RuntimeValue(
-                static_cast<std::int64_t>(
-                    tmValue.tm_year + 1900
-                )
-            )
-        );
-
-        vector->pushback(
-            RuntimeValue(
-                static_cast<std::int64_t>(
-                    tmValue.tm_mon + 1
-                )
-            )
-        );
-
-        vector->pushback(
-            RuntimeValue(
-                static_cast<std::int64_t>(
-                    tmValue.tm_mday
-                )
-            )
-        );
-
-        vector->pushback(
-            RuntimeValue(
-                static_cast<std::int64_t>(
-                    tmValue.tm_hour
-                )
-            )
-        );
-
-        vector->pushback(
-            RuntimeValue(
-                static_cast<std::int64_t>(
-                    tmValue.tm_min
-                )
-            )
-        );
-
-        vector->pushback(
-            RuntimeValue(
-                static_cast<std::int64_t>(
-                    tmValue.tm_sec
-                )
-            )
-        );
-
-        vector->pushback(
-            RuntimeValue(
-                subsecond / NS_PER_MS
-            )
-        );
-
-        vector->pushback(
-            RuntimeValue(
-                subsecond % NS_PER_MS
-            )
-        );
-
-        return RuntimeValue(
-            std::move(vector)
-        );
-    }
-
 }
-
 
 Library createTimeLibrary()
 {
@@ -2505,66 +1378,16 @@ Library createTimeLibrary()
     {
         "time",
         {
-            {
-                "now",
-                BuiltinEntry{
-                    static_cast<BuiltinFunc>(
-                        nokitime::now
-                    )
-                }
-            },
-            {
-                "set",
-                BuiltinEntry{
-                    static_cast<BuiltinFunc>(
-                        static_cast<
-                            RuntimeValue (*)(
-                                const std::vector<RuntimeValue>&
-                            )
-                        >(nokitime::set)
-                    )
-                }
-            },
-            {
-                "getrealtimeyear",
-                BuiltinEntry{
-                    static_cast<BuiltinFunc>(
-                        nokitime::getrealtimeyear
-                    )
-                }
-            },
-            {
-                "getrealtimemonth",
-                BuiltinEntry{
-                    static_cast<BuiltinFunc>(
-                        nokitime::getrealtimemonth
-                    )
-                }
-            },
-            {
-                "getrealtimeday",
-                BuiltinEntry{
-                    static_cast<BuiltinFunc>(
-                        nokitime::getrealtimeday
-                    )
-                }
-            },
-            {
-                "getrealtimemin",
-                BuiltinEntry{
-                    static_cast<BuiltinFunc>(
-                        nokitime::getrealtimemin
-                    )
-                }
-            },
-            {
-                "getrealtimesec",
-                BuiltinEntry{
-                    static_cast<BuiltinFunc>(
-                        nokitime::getrealtimesec
-                    )
-                }
-            }
+            {"now", BuiltinEntry{static_cast<BuiltinFunc>(nokitime::now)}},
+            {"create", BuiltinEntry{static_cast<BuiltinFunc>(nokitime::create)}},
+            // Alias para projetos que ainda usam time.set(...) como factory.
+            {"set", BuiltinEntry{static_cast<BuiltinFunc>(nokitime::create)}},
+            {"getrealtimeyear", BuiltinEntry{static_cast<BuiltinFunc>(nokitime::getrealtimeyear)}},
+            {"getrealtimemonth", BuiltinEntry{static_cast<BuiltinFunc>(nokitime::getrealtimemonth)}},
+            {"getrealtimeday", BuiltinEntry{static_cast<BuiltinFunc>(nokitime::getrealtimeday)}},
+            {"getrealtimehour", BuiltinEntry{static_cast<BuiltinFunc>(nokitime::getrealtimehour)}},
+            {"getrealtimemin", BuiltinEntry{static_cast<BuiltinFunc>(nokitime::getrealtimemin)}},
+            {"getrealtimesec", BuiltinEntry{static_cast<BuiltinFunc>(nokitime::getrealtimesec)}}
         },
         {},
         nokitime::createInitializer

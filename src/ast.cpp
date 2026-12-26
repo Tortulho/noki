@@ -61,7 +61,8 @@ std::unique_ptr<ASTNode> ASTNode::ast_newClassFieldDeclaration(
     TypeNode fieldType,
     std::unique_ptr<ASTNode> name,
     std::unique_ptr<ASTNode> defaultValue,
-    AccessModifier accessModifier
+    AccessModifier accessModifier,
+    std::string_view classTypeName
 )
 {
     auto node = std::make_unique<ASTNode>();
@@ -72,6 +73,13 @@ std::unique_ptr<ASTNode> ASTNode::ast_newClassFieldDeclaration(
 
     node->children.push_back(std::move(name));
     node->children.push_back(std::move(defaultValue));
+
+    if (!classTypeName.empty())
+    {
+        node->children.push_back(
+            ASTNode::ast_newVar(classTypeName)
+        );
+    }
 
     return node;
 }
@@ -86,6 +94,14 @@ std::unique_ptr<ASTNode> ASTNode::ast_newVar(std::string_view text)
     node->type = TypeNode::VARIABLE;
     node->as = text;
 
+    return node;
+}
+
+std::unique_ptr<ASTNode> ASTNode::ast_newThis()
+{
+    auto node = std::make_unique<ASTNode>();
+    node->type = TypeNode::THIS;
+    node->as = TypeNode::THIS;
     return node;
 }
 
@@ -230,6 +246,21 @@ std::unique_ptr<ASTNode> ASTNode::ast_newWhile(
     return node;
 }
 
+std::unique_ptr<ASTNode> ASTNode::ast_newFor(
+    std::unique_ptr<ASTNode> variable,
+    std::unique_ptr<ASTNode> iterable,
+    std::unique_ptr<ASTNode> block)
+{
+    auto node = std::make_unique<ASTNode>();
+
+    node->type = TypeNode::FOR;
+    node->children.push_back(std::move(variable));
+    node->children.push_back(std::move(iterable));
+    node->children.push_back(std::move(block));
+
+    return node;
+}
+
 std::unique_ptr<ASTNode> ASTNode::ast_newImport(std::string_view name)
 {
     auto node = std::make_unique<ASTNode>();
@@ -348,6 +379,10 @@ void ASTNode::dump(int indent) const
                   << ")";
         break;
 
+    case TypeNode::THIS:
+        std::cout << "THIS";
+        break;
+
     case TypeNode::BINARY_EXPR:
         std::cout << "BINARY_EXPR op=" << op;
         break;
@@ -374,6 +409,10 @@ void ASTNode::dump(int indent) const
 
     case TypeNode::WHILE:
         std::cout << "WHILE";
+        break;
+
+    case TypeNode::FOR:
+        std::cout << "FOR";
         break;
 
     case TypeNode::IMPORT:
@@ -471,6 +510,18 @@ void ASTNode::dump(int indent) const
             break;
         }
 
+        // Classe base opcional (guardada em as).
+        if (std::holds_alternative<std::string_view>(as))
+        {
+            const std::string_view baseName =
+                std::get<std::string_view>(as);
+
+            if (!baseName.empty())
+            {
+                std::cout << " base=" << baseName;
+            }
+        }
+
         break;
     }
 
@@ -521,8 +572,26 @@ void ASTNode::dump(int indent) const
             std::cout << "vector";
             break;
 
+        case TypeNode::FUNCTION_TYPE:
+            std::cout << "func";
+            break;
+
         case TypeNode::ANYVALUE:
             std::cout << "any";
+            break;
+
+        case TypeNode::CLASSTYPE:
+            std::cout << "class";
+
+            if (
+                children.size() == 3 &&
+                children[2] != nullptr &&
+                children[2]->getType() == TypeNode::VARIABLE
+            )
+            {
+                std::cout << "(" << children[2]->getString() << ")";
+            }
+
             break;
 
         default:
@@ -532,6 +601,10 @@ void ASTNode::dump(int indent) const
 
         break;
     }
+
+    case TypeNode::CLASS_BASE_INIT:
+        std::cout << "CLASS BASE INIT";
+        break;
     
     default:
         std::cout << "UNKNOWN";
