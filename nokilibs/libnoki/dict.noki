@@ -1,0 +1,163 @@
+# Dicionario Noki implementado inteiramente em .noki.
+#
+# Armazenamento:
+#   _keys   -> Array<string>, através da biblioteca array.
+#   _values -> vector Noki, para permitir valores heterogeneos.
+#
+# A posicao de cada chave corresponde a posicao do seu valor.
+# A ordem de insercao e preservada.
+
+import array
+import vector
+
+class Dict
+{
+    private:
+    any : _keys
+    vector : _values
+
+    public:
+
+    # Cria um dicionario vazio.
+    func init()
+    {
+        _keys = array.create("string")
+    }
+
+    # Devolve o numero de pares chave/valor.
+    func size()
+    {
+        return _keys.size()
+    }
+
+    # Devolve true se nao existirem entradas.
+    func empty()
+    {
+        return _keys.size() == 0
+    }
+
+    # Verifica se a chave existe.
+    # As chaves sao sempre strings.
+    func has(string : key)
+    {
+        return _keys.find(key) != -1
+    }
+
+    # Insere uma chave ou actualiza o valor existente.
+    # Devolve true se inseriu uma chave nova; false se actualizou.
+    func set(string : key, any : value)
+    {
+        index = _keys.find(key)
+
+        if (index == -1)
+        {
+            _keys.append(key)
+            _values.pushback(value)
+            return true
+        }
+
+        _values[index] = value
+        return false
+    }
+
+    # Devolve o valor associado a key.
+    # Devolve null quando a chave nao existe; usa has() para distinguir
+    # uma chave inexistente de uma chave cujo valor e null.
+    func get(string : key)
+    {
+        index = _keys.find(key)
+
+        if (index == -1)
+        {
+            return null
+        }
+
+        return _values[index]
+    }
+
+    # Devolve o valor associado a key ou defaultValue se nao existir.
+    func getOr(string : key, any : defaultValue)
+    {
+        index = _keys.find(key)
+
+        if (index == -1)
+        {
+            return defaultValue
+        }
+
+        return _values[index]
+    }
+
+    # Remove a entrada e devolve true se a chave existia.
+    func remove(string : key)
+    {
+        index = _keys.find(key)
+
+        if (index == -1)
+        {
+            return false
+        }
+
+        _keys.pop(index)
+        _values.pop(index)
+
+        return true
+    }
+
+    # Remove a entrada e devolve o valor anterior.
+    # Devolve null se a chave nao existia.
+    func pop(string : key)
+    {
+        index = _keys.find(key)
+
+        if (index == -1)
+        {
+            return null
+        }
+
+        value = _values[index]
+
+        _keys.pop(index)
+        _values.pop(index)
+
+        return value
+    }
+
+    # Remove todas as entradas.
+    func clear()
+    {
+        _keys.clear()
+        _values.clear()
+    }
+
+    # Devolve uma copia independente das chaves, pela ordem de insercao.
+    func keys()
+    {
+        return _keys
+    }
+
+    # Devolve uma copia independente dos valores, pela ordem das chaves.
+    func values()
+    {
+        return _values
+    }
+
+    # Devolve um vector de pares [key, value], pela ordem de insercao.
+    func entries()
+    {
+        result = []
+        index = 0
+
+        while (index < _keys.size())
+        {
+            result.pushback([
+                _keys.get(index),
+                _values[index]
+            ])
+
+            index = index + 1
+        }
+
+        return result
+    }
+}
